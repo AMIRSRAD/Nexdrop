@@ -290,6 +290,7 @@ export const api = {
         referer: from?.referer || null,
         userAgent: from?.userAgent || null,
         headers: from?.headers && Object.keys(from.headers).length ? from.headers : null,
+        headersFrom: from?.headersFrom ?? null,
       });
     }
     // Browser mock probe
@@ -624,7 +625,7 @@ export const api = {
     }
     return {
       browsers: [
-        { id: 'edge', name: 'Microsoft Edge', family: 'chromium', installed: true, connected: true, ever_connected: true, last_seen_secs_ago: 40, version: '1.8.0' },
+        { id: 'edge', name: 'Microsoft Edge', family: 'chromium', installed: true, connected: true, ever_connected: true, last_seen_secs_ago: 40, version: '1.8.1' },
         { id: 'firefox', name: 'Mozilla Firefox', family: 'firefox', installed: true, connected: false, ever_connected: false },
       ],
       signed_firefox: false,
@@ -765,7 +766,7 @@ export const api = {
     if (isTauri()) {
       return await invoke<{ name: string; version: string }>('get_app_info_cmd');
     }
-    return { name: 'Nexdrop', version: '1.8.0' };
+    return { name: 'Nexdrop', version: '1.8.1' };
   },
 
   /** Cancels a pending "sleep / shut down when finished" countdown. */

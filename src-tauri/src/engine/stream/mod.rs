@@ -27,7 +27,7 @@ use url::Url;
 use crate::db::models::{DownloadProgressEvent, DownloadStatus, DownloadTask};
 use crate::engine::auth::build_header_list;
 use crate::engine::downloader::{
-    backoff_delay, check_disk_space, file_name_of, finish_task, paused, same_host, wait_paused, DownloadEngine,
+    backoff_delay, check_disk_space, file_name_of, finish_task, part_path, paused, same_host, wait_paused, DownloadEngine,
 };
 use crate::engine::probe::{reserve_unique_path, sanitize_filename};
 use crate::engine::speed::RateLimiter;
@@ -636,18 +636,20 @@ impl Limits {
     }
 }
 
-fn track_paths(dir: &Path, filename: &str, i: usize) -> (PathBuf, PathBuf) {
-    (dir.join(format!("{filename}.nexpart.t{i}")), dir.join(format!("{filename}.nexpart.t{i}.json")))
+/// The data and progress files of track `i`, next to the download's partial file `part`.
+fn track_paths(part: &Path, i: usize) -> (PathBuf, PathBuf) {
+    let base = part.to_string_lossy();
+    (PathBuf::from(format!("{base}.t{i}")), PathBuf::from(format!("{base}.t{i}.json")))
 }
 
 /// Removes every partial file of a stream download.
-pub fn remove_partials(dir: &Path, filename: &str) {
+pub fn remove_partials(part: &Path) {
     for i in 0..4 {
-        let (part, side) = track_paths(dir, filename, i);
-        let _ = std::fs::remove_file(part);
+        let (data, side) = track_paths(part, i);
+        let _ = std::fs::remove_file(data);
         let _ = std::fs::remove_file(side);
     }
-    let _ = std::fs::remove_file(dir.join(format!("{filename}.nexpart")));
+    let _ = std::fs::remove_file(part);
 }
 
 struct Counters {
@@ -692,10 +694,11 @@ impl DownloadEngine {
         let wanted_name = format!("{stem}.{extension}");
         if wanted_name != task.filename {
             // The container turned out different from the estimate made when it was added.
-            remove_partials(&dest_dir, &task.filename);
+            remove_partials(&part_path(&task));
             task.filename = wanted_name;
         }
         let filename = task.filename.clone();
+        let partial = part_path(&task);
 
         let estimate = resolved.estimated_bytes().max(1);
         check_disk_space(&dest_dir, estimate.saturating_mul(if resolved.tracks.len() > 1 { 2 } else { 1 }))?;
@@ -750,7 +753,7 @@ impl DownloadEngine {
 
         let mut part_paths = Vec::new();
         for (i, track) in resolved.tracks.iter().enumerate() {
-            let (part, side) = track_paths(&dest_dir, &filename, i);
+            let (part, side) = track_paths(&partial, i);
             part_paths.push(part.clone());
             let end = self
                 .download_track(&fetch, track, &part, &side, connections, &limits, &mut pause_rx, &counters, &mut |c| {
@@ -792,7 +795,7 @@ impl DownloadEngine {
                 }
             }
         }
-        remove_partials(&dest_dir, &filename);
+        remove_partials(&partial);
 
         let size = tokio::fs::metadata(&final_path).await.map(|m| m.len()).unwrap_or(0);
         finish_task(&mut task, &final_path);

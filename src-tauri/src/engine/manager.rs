@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -16,8 +16,8 @@ use crate::db::models::{
 use crate::engine::queues;
 use crate::engine::speed::RateLimiter;
 use crate::db::Repository;
-use crate::engine::downloader::DownloadEngine;
-use crate::engine::auth::{build_header_list, headers_for_credential, is_forbidden_header};
+use crate::engine::downloader::{map_path_of, new_part_path, part_path, DownloadEngine};
+use crate::engine::auth::{build_header_list, headers_for_credential, headers_for_link, is_forbidden_header};
 use crate::engine::checksum::{check_expected, normalize_expected_checksum};
 use crate::engine::probe::{probe_url_with, sanitize_filename, ProbeOptions, ProbeResult};
 use crate::engine::security;
@@ -56,8 +56,11 @@ pub struct DownloadManager {
     probe_cache: Mutex<HashMap<String, (Instant, ProbeResult)>>,
     /// Downloads that finished since the queue was last idle ("when all finish" actions).
     completed_in_batch: AtomicUsize,
-    /// Downloads the scheduler paused when its window closed; resumed when it reopens.
-    scheduler_paused: Mutex<HashSet<String>>,
+    /// Failed downloads waiting for their automatic retry, with their queue: neither the queue
+    /// nor the whole batch is finished while one is waiting.
+    retry_waiting: Mutex<HashMap<String, String>>,
+    /// Set once the app is quitting: nothing new may start.
+    quitting: AtomicBool,
     /// Cancel flag of a pending sleep/shutdown countdown, if one is running.
     pending_power: Mutex<Option<Arc<AtomicBool>>>,
     /// What each queue is doing right now (forced open, last evaluation).
@@ -82,7 +85,8 @@ impl DownloadManager {
             queue_lock: AsyncMutex::new(()),
             probe_cache: Mutex::new(HashMap::new()),
             completed_in_batch: AtomicUsize::new(0),
-            scheduler_paused: Mutex::new(HashSet::new()),
+            retry_waiting: Mutex::new(HashMap::new()),
+            quitting: AtomicBool::new(false),
             pending_power: Mutex::new(None),
             queue_runtime: Mutex::new(HashMap::new()),
             queue_limiters: Mutex::new(HashMap::new()),
@@ -331,10 +335,7 @@ impl DownloadManager {
             Ok(None) => None,
             Err(e) => return Err(e),
         };
-        let custom_headers: HashMap<String, String> = req
-            .custom_headers
-            .clone()
-            .unwrap_or_default()
+        let custom_headers: HashMap<String, String> = headers_for_link(req.custom_headers.clone().unwrap_or_default(), req.headers_from.as_deref(), &req.url)
             .into_iter()
             .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty() && !is_forbidden_header(k))
             .collect();
@@ -398,7 +399,7 @@ impl DownloadManager {
             final_url: Some(probe.final_url),
             filename: safe_filename.clone(),
             destination_path: dest_dir_str.clone(),
-            temp_path: dest_dir.join(format!("{}.nexpart", safe_filename)).to_string_lossy().to_string(),
+            temp_path: new_part_path(&dest_dir, &safe_filename, &id).to_string_lossy().to_string(),
             total_bytes: probe.total_bytes,
             downloaded_bytes: 0,
             status: if req.scheduled_time.is_some() {
@@ -486,10 +487,7 @@ impl DownloadManager {
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err("Only http and https links can be downloaded".to_string());
         }
-        let custom_headers: HashMap<String, String> = req
-            .custom_headers
-            .clone()
-            .unwrap_or_default()
+        let custom_headers: HashMap<String, String> = headers_for_link(req.custom_headers.clone().unwrap_or_default(), req.headers_from.as_deref(), &req.url)
             .into_iter()
             .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty() && !is_forbidden_header(k))
             .collect();
@@ -526,13 +524,14 @@ impl DownloadManager {
         // The chosen quality travels in `etag` (unused by streams otherwise): when the
         // download starts again later, the playlist is read afresh and this picks the same quality.
         let variant = resolved.variant.clone();
+        let temp_path = new_part_path(&dest_dir, &filename, &id).to_string_lossy().to_string();
         let task = DownloadTask {
             id,
             url: url.clone(),
             final_url: None,
             filename: filename.clone(),
             destination_path: dest_dir.to_string_lossy().to_string(),
-            temp_path: String::new(),
+            temp_path,
             total_bytes: resolved.estimated_bytes() as i64,
             downloaded_bytes: 0,
             status: if req.scheduled_time.is_some() {
@@ -610,6 +609,12 @@ impl DownloadManager {
         self.apply_runtime_settings();
 
         self.recover_interrupted();
+        if let Ok(conn) = self.get_db_conn() {
+            for part in Repository::separate_shared_partials(&conn).unwrap_or_default() {
+                stream::remove_partials(&part);
+                let _ = std::fs::remove_file(map_path_of(&part));
+            }
+        }
         let manager = Arc::clone(self);
         tauri::async_runtime::spawn(async move { manager.resume_seeding_after_start().await });
         if !self.get_settings().auto_resume_on_launch {
@@ -837,6 +842,8 @@ impl DownloadManager {
     /// Called when the app is quitting: stop every running download cleanly (progress
     /// is saved) but leave it marked as in progress, so it carries on at the next launch.
     pub async fn shutdown(&self) {
+        // First, so the places freed below aren't given to waiting downloads.
+        self.quitting.store(true, Ordering::SeqCst);
         {
             let active = self.active_controllers.lock();
             for tx in active.values() {
@@ -1049,10 +1056,6 @@ impl DownloadManager {
                 }
             }
         }
-        self.scheduler_paused.lock().retain(|tid| {
-            // Forgotten: everything paused in this queue was just re-queued.
-            self.get_db_conn().ok().and_then(|c| Repository::get_download(&c, tid).ok().flatten()).map(|t| t.queue_id != id).unwrap_or(false)
-        });
         let _ = self.app_handle.emit("download-status-changed", serde_json::json!({}));
         let _ = self.app_handle.emit("queues-changed", serde_json::json!({}));
         self.process_queue().await;
@@ -1102,7 +1105,11 @@ impl DownloadManager {
                 match was_open {
                     // First evaluation. A closed queue must not have anything running
                     // (e.g. its schedule was edited before we ever saw it open).
-                    None if open => opened_any = true,
+                    // Opened while the app was closed: what the schedule paused last time goes on.
+                    None if open => {
+                        opened_any = true;
+                        self.resume_scheduler_paused(&queue.id);
+                    }
                     None => {
                         let paused = self.pause_queue_for_schedule(&queue.id).await;
                         if paused > 0 {
@@ -1152,8 +1159,11 @@ impl DownloadManager {
             .filter(|id| all.iter().any(|t| &t.id == id && t.queue_id == queue_id))
             .collect();
         for id in &ids {
-            if self.pause_download(id).is_ok() {
-                self.scheduler_paused.lock().insert(id.clone());
+            // Not the ones the user paused a moment ago: those stay paused.
+            if self.pause_if_unfinished(id).unwrap_or(false) {
+                if let Ok(conn) = self.get_db_conn() {
+                    let _ = Repository::set_flag(&conn, id, Repository::SCHEDULE_PAUSED);
+                }
             }
         }
         // Give the runs a moment to stop and save their progress.
@@ -1169,22 +1179,7 @@ impl DownloadManager {
     /// A queue's window opened: bring back what the schedule paused in it.
     fn resume_scheduler_paused(&self, queue_id: &str) {
         let Ok(conn) = self.get_db_conn() else { return };
-        let now = chrono::Utc::now().timestamp();
-        let ids: Vec<String> = self.scheduler_paused.lock().iter().cloned().collect();
-        for id in ids {
-            let Ok(Some(task)) = Repository::get_download(&conn, &id) else {
-                self.scheduler_paused.lock().remove(&id);
-                continue;
-            };
-            if task.queue_id != queue_id {
-                continue;
-            }
-            self.scheduler_paused.lock().remove(&id);
-            // Only if it's still sitting where the schedule left it.
-            if task.status == DownloadStatus::Paused {
-                let _ = Repository::update_status(&conn, &id, DownloadStatus::Queued, None, None, now);
-            }
-        }
+        let _ = Repository::resume_schedule_paused(&conn, queue_id, chrono::Utc::now().timestamp());
     }
 
     /// Puts a failed download back in its queue after the queue's retry delay.
@@ -1202,26 +1197,33 @@ impl DownloadManager {
             *n += 1;
             *n
         };
-        let (manager, id) = (Arc::clone(self), task_id.to_string());
+        self.retry_waiting.lock().insert(task_id.to_string(), queue_id.to_string());
+        let (manager, id, queue_id) = (Arc::clone(self), task_id.to_string(), queue_id.to_string());
         let delay = Duration::from_secs(queue.retry_delay_secs);
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(delay).await;
-            let Ok(conn) = manager.get_db_conn() else { return };
             // Still failed? (The user may have retried, paused or removed it meanwhile.)
-            if let Ok(Some(task)) = Repository::get_download(&conn, &id) {
-                if task.status == DownloadStatus::Failed {
-                    let _ = Repository::update_status(&conn, &id, DownloadStatus::Queued, None, None, chrono::Utc::now().timestamp());
-                    log::info!("Retrying {} automatically (attempt {used})", task.filename);
-                    let _ = manager.app_handle.emit("download-status-changed", serde_json::json!({ "id": id }));
-                    manager.process_queue().await;
-                }
+            let failed = manager.get_download(&id).ok().flatten().filter(|t| t.status == DownloadStatus::Failed);
+            if let (Some(task), Ok(conn)) = (failed, manager.get_db_conn()) {
+                let _ = Repository::update_status(&conn, &id, DownloadStatus::Queued, None, None, chrono::Utc::now().timestamp());
+                log::info!("Retrying {} automatically (attempt {used})", task.filename);
+                let _ = manager.app_handle.emit("download-status-changed", serde_json::json!({ "id": id }));
             }
+            // Only now, when it is back in line (or gone), does it stop counting as unfinished.
+            manager.retry_waiting.lock().remove(&id);
+            manager.process_queue().await;
+            // If there was nothing to retry any more, the others may have been waiting on it.
+            manager.run_completion_action_if_idle();
+            manager.queue_finished_check(&queue_id);
         });
     }
 
     /// After a run ends: if its queue is now empty, finish the queue (clear
     /// "Start now" and run its "when finished" action).
     fn queue_finished_check(self: &Arc<Self>, queue_id: &str) {
+        if self.quitting.load(Ordering::SeqCst) || self.retry_waiting.lock().values().any(|q| q == queue_id) {
+            return;
+        }
         let active = self.get_active_task_ids();
         let busy = self
             .get_db_conn()
@@ -1279,7 +1281,7 @@ impl DownloadManager {
 
     /// Runs the user's "when all downloads finish" action once everything has gone idle.
     fn run_completion_action_if_idle(self: &Arc<Self>) {
-        if !self.active_controllers.lock().is_empty() {
+        if !self.active_controllers.lock().is_empty() || self.quitting.load(Ordering::SeqCst) || !self.retry_waiting.lock().is_empty() {
             return;
         }
         let queued_left = self
@@ -1361,6 +1363,9 @@ impl DownloadManager {
     pub async fn process_queue(self: &Arc<Self>) {
         // Only one scheduling pass at a time.
         let _guard = self.queue_lock.lock().await;
+        if self.quitting.load(Ordering::SeqCst) {
+            return;
+        }
 
         let settings = self.get_settings();
         let active_ids: Vec<String> = self.active_controllers.lock().keys().cloned().collect();
@@ -1416,7 +1421,8 @@ impl DownloadManager {
         let (pause_tx, pause_rx) = watch::channel(false);
         {
             let mut active = self.active_controllers.lock();
-            if active.contains_key(&task.id) {
+            // Checked under the lock: `shutdown` stops everything in this map after setting it.
+            if active.contains_key(&task.id) || self.quitting.load(Ordering::SeqCst) {
                 return false;
             }
             active.insert(task.id.clone(), pause_tx);
@@ -1426,6 +1432,7 @@ impl DownloadManager {
         if let Ok(conn) = self.get_db_conn() {
             let now = chrono::Utc::now().timestamp();
             let _ = Repository::update_status(&conn, &task.id, DownloadStatus::Downloading, None, None, now);
+            let _ = Repository::clear_flag(&conn, &task.id, Repository::SCHEDULE_PAUSED);
         }
 
         let manager = Arc::clone(self);
@@ -1656,6 +1663,16 @@ impl DownloadManager {
     }
 
     pub fn pause_download(&self, id: &str) -> Result<(), String> {
+        if self.pause_if_unfinished(id)? {
+            // Paused by the user: a schedule must not start it again.
+            let conn = self.get_db_conn().map_err(|e| e.to_string())?;
+            let _ = Repository::clear_flag(&conn, id, Repository::SCHEDULE_PAUSED);
+        }
+        Ok(())
+    }
+
+    /// Stops a download's run and marks it paused. A finished one keeps its state (`false`).
+    fn pause_if_unfinished(&self, id: &str) -> Result<bool, String> {
         {
             let active = self.active_controllers.lock();
             if let Some(tx) = active.get(id) {
@@ -1665,14 +1682,16 @@ impl DownloadManager {
 
         let conn = self.get_db_conn().map_err(|e| e.to_string())?;
         let now = chrono::Utc::now().timestamp();
-        Repository::update_status(&conn, id, DownloadStatus::Paused, None, None, now).map_err(|e| e.to_string())?;
+        let changed = Repository::pause_unfinished(&conn, id, now).map_err(|e| e.to_string())?;
 
-        let _ = self.app_handle.emit("download-status-changed", serde_json::json!({
-            "id": id,
-            "status": "paused"
-        }));
+        if changed {
+            let _ = self.app_handle.emit("download-status-changed", serde_json::json!({
+                "id": id,
+                "status": "paused"
+            }));
+        }
 
-        Ok(())
+        Ok(changed)
     }
 
     pub async fn resume_download(self: &Arc<Self>, id: &str) -> Result<(), String> {
@@ -1786,7 +1805,6 @@ impl DownloadManager {
         self.retries_used.lock().remove(id);
         let now = chrono::Utc::now().timestamp();
         Repository::update_status(&conn, id, DownloadStatus::Queued, None, None, now).map_err(|e| e.to_string())?;
-        self.scheduler_paused.lock().retain(|t| t != id);
         let line = Repository::queue_line(&conn, &task.queue_id).map_err(|e| e.to_string())?;
         let moved = crate::engine::order::reorder(&line, &std::collections::HashSet::from([id.to_string()]), "top");
         let _ = Repository::set_queue_line(&conn, &moved);
@@ -1885,14 +1903,13 @@ impl DownloadManager {
         if let Ok(Some(task)) = Repository::get_download(&conn, id) {
             // A download that isn't finished has no file of the user's yet, only temporary data:
             // that always goes. A finished file is only deleted when asked.
-            let delete_file = delete_file || task.status != DownloadStatus::Completed;
+            let finished = task.status == DownloadStatus::Completed;
             if task.kind == "torrent" {
-                self.remove_torrent(&task, delete_file).await;
-            } else if delete_file {
-                if task.status == DownloadStatus::Completed {
-                    let _ = std::fs::remove_file(Path::new(&task.destination_path).join(&task.filename));
-                }
+                self.remove_torrent(&task, delete_file || !finished).await;
+            } else if !finished {
                 remove_partial_files(&task);
+            } else if delete_file {
+                let _ = std::fs::remove_file(Path::new(&task.destination_path).join(&task.filename));
             }
         }
 
@@ -1977,10 +1994,15 @@ impl DownloadManager {
 /// its progress map, and the per-segment files older versions used.
 fn remove_partial_files(task: &DownloadTask) {
     let dir = Path::new(&task.destination_path);
-    stream::remove_partials(dir, &task.filename);
-    for suffix in ["nexpart", "nexpart.map", "nexpart.map.tmp", "nexmerge"] {
-        let _ = std::fs::remove_file(dir.join(format!("{}.{}", task.filename, suffix)));
+    let part = part_path(task);
+    let map = map_path_of(&part);
+    stream::remove_partials(&part);
+    let _ = std::fs::remove_file(map.with_extension("map.tmp"));
+    let _ = std::fs::remove_file(map);
+    if part.file_name().map(|n| n.to_string_lossy() != format!("{}.nexpart", task.filename)).unwrap_or(true) {
+        return; // added by 1.8.1 or later: nothing else was ever written
     }
+    let _ = std::fs::remove_file(dir.join(format!("{}.nexmerge", task.filename)));
     for i in 0..32 {
         let _ = std::fs::remove_file(dir.join(format!("{}.nexpart_seg_{}", task.filename, i)));
     }

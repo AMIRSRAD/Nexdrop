@@ -62,7 +62,8 @@ Tests: 18 Rust tests pass, including regression tests for stale resume data, ser
 | Proxy setting | ✅ Fixed | Tasks are saved with the app's proxy setting when the request doesn't specify one. Before, the engine ignored the global proxy setting. |
 | Speed limits | ✅ Done | Per-download limits now apply to segmented downloads (they used to apply to single-stream only), and the **global limit** from Settings and the status bar works, on a shared token bucket. Pause stays instant while connections wait for tokens. |
 | §5.1 Database | ✅ Done | Busy timeout (writes used to fail instantly with "database is locked" and be silently dropped), schema setup once per process, transactional segment replacement, one query for all segments instead of one per download, and no duplicated row-mapping code. |
-| Delete / cancel | ✅ Fixed | These wait for a stopping run to release its files, then remove the `.nexpart` file, its map, and any old `_seg_N` files. |
+| Delete / cancel | ✅ Fixed | These wait for a stopping run to release its files, then remove the `.nexpart` file, its map, and any old `_seg_N` files. Since 1.8.1 a finished download's files are deleted only when asked (1.6.1 to 1.8.0 always deleted a finished torrent's files, and never a finished file). |
+| Same file name twice | ✅ Fixed in 1.8.1 | Partial files are named `name.<id>.nexpart`. Before, two downloads of the same name in one folder shared `name.nexpart` and could corrupt each other. |
 | Slow-connection detection | ⏳ | Stealing already routes work around slow connections, but a connection that is slow yet steady is never dropped. |
 | Old in-progress downloads | ⚠️ | Downloads half-finished with the **old** engine (`.nexpart_seg_N` files) won't resume. They restart from zero. |
 

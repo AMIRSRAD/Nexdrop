@@ -83,6 +83,28 @@ pub fn headers_for_credential(url: &str, cred: &SiteCredential) -> Vec<(String, 
     out
 }
 
+/// May headers that came from `source` (a page's cookies) go with a request to `url`?
+/// Only to the same site name, and never from an encrypted page to an unencrypted link.
+pub fn headers_belong_to(source: &str, url: &str) -> bool {
+    match (Url::parse(source.trim()), Url::parse(url.trim())) {
+        (Ok(from), Ok(to)) => {
+            from.host_str().is_some()
+                && from.host_str() == to.host_str()
+                && !crate::engine::client::is_downgrade(from.scheme(), to.scheme())
+        }
+        _ => false,
+    }
+}
+
+/// The headers to use for `url`: all of them when they were given for this very link
+/// (`source` is `None`), otherwise only if they belong to the link's site.
+pub fn headers_for_link(headers: HashMap<String, String>, source: Option<&str>, url: &str) -> HashMap<String, String> {
+    match source {
+        Some(from) if !headers_belong_to(from, url) => HashMap::new(),
+        _ => headers,
+    }
+}
+
 /// Validated, ready-to-send headers: the task's own headers first, then
 /// `extra` (stored-login headers) for any name the task didn't already set.
 pub fn build_header_list(
@@ -138,6 +160,19 @@ mod tests {
             token_or_cookie: token.map(Into::into),
             notes: None,
         }
+    }
+
+    #[test]
+    fn a_pages_cookies_only_go_to_links_on_the_same_site() {
+        let cookies = || HashMap::from([("Cookie".to_string(), "session=secret".to_string())]);
+        let page = Some("https://forum.example.com/thread/1");
+        assert_eq!(headers_for_link(cookies(), page, "https://forum.example.com/files/a.zip"), cookies());
+        assert!(headers_for_link(cookies(), page, "https://other-host.test/a.zip").is_empty(), "another site");
+        assert!(headers_for_link(cookies(), page, "https://forum.example.com.evil.test/a.zip").is_empty(), "a look-alike");
+        assert!(headers_for_link(cookies(), page, "http://forum.example.com/a.zip").is_empty(), "unencrypted");
+        assert!(headers_for_link(cookies(), Some(""), "https://forum.example.com/a.zip").is_empty(), "unknown page");
+        // Headers given for the link itself (cURL import) are kept.
+        assert_eq!(headers_for_link(cookies(), None, "https://anything.test/a.zip"), cookies());
     }
 
     #[test]

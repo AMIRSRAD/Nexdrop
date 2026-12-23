@@ -254,7 +254,7 @@ impl DownloadEngine {
         if task.resumable && task.total_bytes > 0 {
             self.run_ranged(task, final_dest, clients, headers, pause_rx, on_progress).await
         } else {
-            let part_file = dest_dir.join(format!("{}.nexpart", task.filename));
+            let part_file = part_path(&task);
             self.run_single_stream(task, final_dest, part_file, clients[0].clone(), headers, pause_rx, on_progress)
                 .await
         }
@@ -508,9 +508,8 @@ impl DownloadEngine {
                 }
                 Err(RoundFailure::NoRanges) => {
                     // It said it could serve parts but it can't: download it in one piece.
-                    let dest_dir = final_dest.parent().unwrap_or(Path::new(".")).to_path_buf();
-                    let part = dest_dir.join(format!("{}.nexpart", task.filename));
-                    let _ = tokio::fs::remove_file(dest_dir.join(format!("{}.nexpart.map", task.filename))).await;
+                    let part = part_path(&task);
+                    let _ = tokio::fs::remove_file(map_path_of(&part)).await;
                     task.resumable = false;
                     task.connections = 1;
                     return self
@@ -538,8 +537,8 @@ impl DownloadEngine {
     {
         let dest_dir = final_dest.parent().unwrap_or(Path::new(".")).to_path_buf();
         let total = task.total_bytes as u64;
-        let part_path = dest_dir.join(format!("{}.nexpart", task.filename));
-        let map_path = dest_dir.join(format!("{}.nexpart.map", task.filename));
+        let part_path = part_path(task);
+        let map_path = map_path_of(&part_path);
 
         if force_fresh {
             let _ = tokio::fs::remove_file(&part_path).await;
@@ -1941,6 +1940,30 @@ pub(crate) fn paused(mut task: DownloadTask) -> DownloadTask {
     task.speed_bps = 0;
     task.eta_seconds = None;
     task
+}
+
+/// Where a new download keeps its partial data. The id is part of the name, so two downloads
+/// of files with the same name in the same folder never write to each other's data.
+pub fn new_part_path(dir: &Path, filename: &str, id: &str) -> PathBuf {
+    let short: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect();
+    dir.join(format!("{filename}.{short}.nexpart"))
+}
+
+/// The partial file of `task`: the one it was given when it was added. Downloads added by
+/// versions before 1.8.1 use `name.nexpart`.
+pub fn part_path(task: &DownloadTask) -> PathBuf {
+    if task.temp_path.is_empty() {
+        Path::new(&task.destination_path).join(format!("{}.nexpart", task.filename))
+    } else {
+        PathBuf::from(&task.temp_path)
+    }
+}
+
+/// `x.nexpart` -> `x.nexpart.map`, the record of which parts are on disk.
+pub fn map_path_of(part: &Path) -> PathBuf {
+    let mut name = part.as_os_str().to_owned();
+    name.push(".map");
+    PathBuf::from(name)
 }
 
 pub(crate) fn finish_task(task: &mut DownloadTask, final_path: &Path) {

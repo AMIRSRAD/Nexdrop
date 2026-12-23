@@ -439,6 +439,10 @@ pub struct AddDownloadRequest {
     pub user_agent: Option<String>,
     pub referer: Option<String>,
     pub custom_headers: Option<HashMap<String, String>>,
+    /// The page or link `custom_headers` came from. When set, they are only used if this
+    /// download is on the same site (a page can list links to anywhere).
+    #[serde(default)]
+    pub headers_from: Option<String>,
     pub expected_checksum: Option<String>,
     pub mirrors: Option<Vec<String>>,
     pub min_chunk_size: Option<u64>,

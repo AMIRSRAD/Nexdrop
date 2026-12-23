@@ -516,6 +516,7 @@ export default function App() {
         referer: e.payload.referer ?? undefined,
         userAgent: e.payload.user_agent ?? undefined,
         headers: e.payload.headers ?? undefined,
+        headersFrom: e.payload.url,
         checksum: e.payload.expected_checksum ?? undefined,
       }),
     );
@@ -533,7 +534,7 @@ export default function App() {
         text: '',
         links: e.payload.links,
         preselect: e.payload.preselect,
-        request: { referer: e.payload.referer ?? undefined, userAgent: e.payload.user_agent ?? undefined, headers: e.payload.headers ?? undefined },
+        request: { referer: e.payload.referer ?? undefined, userAgent: e.payload.user_agent ?? undefined, headers: e.payload.headers ?? undefined, headersFrom: e.payload.referer ?? undefined },
       }),
     );
     return () => {

@@ -65,6 +65,8 @@ const AddDownloadForm: React.FC<Omit<AddDownloadDialogProps, 'open'>> = ({ initi
   const [probe, setProbe] = useState<ProbeState>({ kind: 'idle' });
   const [curlNote, setCurlNote] = useState<string | null>(null);
   const [customHeaders, setCustomHeaders] = useState<Record<string, string>>(initialRequest?.headers ?? {});
+  // The link those headers are for: editing the address must not send them to another site.
+  const [headersFrom, setHeadersFrom] = useState(initialRequest?.headersFrom ?? '');
 
   const [when, setWhen] = useState<'now' | 'later'>('now');
   const [scheduledAt, setScheduledAt] = useState(defaultScheduleValue(settings.scheduler_start_time));
@@ -95,7 +97,7 @@ const AddDownloadForm: React.FC<Omit<AddDownloadDialogProps, 'open'>> = ({ initi
       let result: UrlProbeResult | null = null;
       let isStream = STREAM_URL_RE.test(target);
       if (!isStream) {
-        result = await api.probeUrl(target, { referer: referer.trim() || undefined, userAgent: userAgent || undefined, headers: customHeaders });
+        result = await api.probeUrl(target, { referer: referer.trim() || undefined, userAgent: userAgent || undefined, headers: customHeaders, headersFrom: Object.keys(customHeaders).length > 0 ? headersFrom : undefined });
         isStream = STREAM_MIME_RE.test(result.mime_type ?? '');
       }
       if (isStream) {
@@ -136,6 +138,7 @@ const AddDownloadForm: React.FC<Omit<AddDownloadDialogProps, 'open'>> = ({ initi
       }
       const headerCount = Object.keys(parsed.custom_headers ?? {}).length;
       setCustomHeaders(parsed.custom_headers ?? {});
+      setHeadersFrom(parsed.url);
       const imported = [
         parsed.user_agent && 'user agent',
         parsed.referer && 'referer',
@@ -204,6 +207,7 @@ const AddDownloadForm: React.FC<Omit<AddDownloadDialogProps, 'open'>> = ({ initi
       setReferer(r.referer);
       setUserAgent(r.user_agent);
       setCustomHeaders(r.cookie ? { Cookie: r.cookie } : {});
+      setHeadersFrom(r.url);
       filenameTouched.current = false;
       setFilename('');
       setCurlNote(r.needed_user ? 'Found it after you finished on the page' : 'Found it on the page');
@@ -270,6 +274,7 @@ const AddDownloadForm: React.FC<Omit<AddDownloadDialogProps, 'open'>> = ({ initi
         proxy_mode: proxyMode,
         custom_proxy_url: proxyMode === 'custom' && proxyUrl.trim() ? proxyUrl.trim() : undefined,
         custom_headers: Object.keys(customHeaders).length > 0 ? customHeaders : undefined,
+        headers_from: Object.keys(customHeaders).length > 0 ? headersFrom : undefined,
         queue_id: queues.length > 0 ? queueId : undefined,
         hold: hold && when === 'now' ? true : undefined,
         overwrite: conflictPath && onConflict === 'replace' ? true : undefined,

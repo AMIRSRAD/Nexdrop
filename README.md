@@ -179,9 +179,9 @@ This part is for developers and curious users. Measurements are in [`ENGINE_REPO
 
 ## The download engine (`src-tauri/src/engine/downloader.rs`)
 
-- **One sparse, preallocated file per download**, written at the right offsets by a dedicated disk thread (writes are coalesced to about 512 KiB or 250 ms). Finishing is an atomic rename; there are no segment files and no merge pass.
+- **One sparse, preallocated file per download**, written at the right offsets by a dedicated disk thread (writes are coalesced to about 512 KiB or 250 ms). Finishing is an atomic rename; there are no segment files and no merge pass. The file's name contains the download's id, so two downloads with the same name never touch each other's data.
 - **Ranges and dynamic segmentation.** The file is cut into ranges; a connection that runs out of work steals the upper half of the biggest range still running. Connections ramp up (up to 16 immediately, then more) and back off on 429/503.
-- **Exact resume.** A done-range map (`name.nexpart.map`) is saved atomically and `fsync`ed. On resume, `If-Range` (strong ETag, else `Last-Modified`) detects a changed file.
+- **Exact resume.** A done-range map (`….nexpart.map`) is saved atomically and `fsync`ed. On resume, `If-Range` (strong ETag, else `Last-Modified`) detects a changed file.
 - **Reliability.** Per-range retries with exponential backoff and jitter, `Retry-After` honoured, stalled connections replaced, network outages waited out for up to ten minutes, expired signed links refreshed through the original URL, servers that ignore `Range` fall back to one stream.
 - **HTTP/1.1 only**, so each "connection" is a real TCP connection (HTTP/2 would multiplex them onto one).
 - **Per-server limit.** Connections to one host are counted across all downloads and shared fairly; a download holding more than its share steps aside when another is waiting.
@@ -256,6 +256,7 @@ The end-to-end scripts (Python 3, `pip install selenium` for the browser ones) n
 python scripts/e2e_queues.py          # queues and schedules
 python scripts/e2e_queue_order.py     # ordering, Download now
 python scripts/e2e_features.py        # refresh link, replace, proxy test, removal
+python scripts/e2e_fixes.py           # removing files, same names, cookies, restart, quitting
 python scripts/e2e_bulk.py            # Add multiple
 python scripts/e2e_resolver.py        # Find the download
 python scripts/e2e_extension.py       # real Edge and Firefox with the extension

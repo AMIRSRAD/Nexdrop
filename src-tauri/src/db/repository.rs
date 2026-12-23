@@ -390,6 +390,65 @@ impl Repository {
         Ok(())
     }
 
+    /// Pauses a download that is running or waiting. Returns whether anything changed: a finished
+    /// (or failed, or already paused) download keeps its state.
+    pub fn pause_unfinished(conn: &Connection, id: &str, now: i64) -> Result<bool> {
+        let n = conn.execute(
+            "UPDATE downloads SET status = 'paused', error_message = NULL, speed_bps = 0, eta_seconds = NULL, updated_at = ?1
+             WHERE id = ?2 AND status IN ('downloading', 'queued')",
+            params![now, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Set on downloads that a queue's schedule paused (not the user), so they continue when the
+    /// queue next opens, even if the computer was turned off in between.
+    pub const SCHEDULE_PAUSED: &'static str = "schedule_paused";
+
+    /// Puts what the schedule paused in `queue_id` back in line. Returns how many.
+    pub fn resume_schedule_paused(conn: &Connection, queue_id: &str, now: i64) -> Result<usize> {
+        let n = conn.execute(
+            "UPDATE downloads SET status = 'queued', error_message = NULL, updated_at = ?1
+             WHERE queue_id = ?2 AND status = 'paused'
+               AND id IN (SELECT task_id FROM download_flags WHERE flag = ?3)",
+            params![now, queue_id, Self::SCHEDULE_PAUSED],
+        )?;
+        conn.execute(
+            "DELETE FROM download_flags WHERE flag = ?1 AND task_id IN (SELECT id FROM downloads WHERE queue_id = ?2)",
+            params![Self::SCHEDULE_PAUSED, queue_id],
+        )?;
+        Ok(n)
+    }
+
+    /// Versions before 1.8.1 named partial files after the download only, so two downloads of
+    /// the same name in one folder shared one. Gives each its own; data that more than one of
+    /// them wrote to is mixed up, so those start over. Returns the shared files to delete.
+    pub fn separate_shared_partials(conn: &Connection) -> Result<Vec<PathBuf>> {
+        let mut groups: HashMap<String, Vec<DownloadTask>> = HashMap::new();
+        for task in Self::get_all_downloads(conn)? {
+            if task.kind != "torrent" && task.status != DownloadStatus::Completed {
+                let part = crate::engine::downloader::part_path(&task);
+                groups.entry(part.to_string_lossy().replace('/', "\\").to_lowercase()).or_default().push(task);
+            }
+        }
+        let mut mixed = Vec::new();
+        for tasks in groups.into_values().filter(|t| t.len() > 1) {
+            let writers = tasks.iter().filter(|t| t.downloaded_bytes > 0).count();
+            if writers > 1 {
+                mixed.push(crate::engine::downloader::part_path(&tasks[0]));
+            }
+            for t in tasks.iter().filter(|t| writers > 1 || t.downloaded_bytes == 0) {
+                let part = crate::engine::downloader::new_part_path(Path::new(&t.destination_path), &t.filename, &t.id);
+                conn.execute(
+                    "UPDATE downloads SET temp_path = ?1, downloaded_bytes = 0 WHERE id = ?2",
+                    params![part.to_string_lossy(), t.id],
+                )?;
+                conn.execute("DELETE FROM segments WHERE download_id = ?1", params![t.id])?;
+            }
+        }
+        Ok(mixed)
+    }
+
     pub fn save_segments(conn: &Connection, download_id: &str, segments: &[DownloadSegment]) -> Result<()> {
         for seg in segments {
             conn.execute(
@@ -803,6 +862,11 @@ let status_str: String = row.get(8)?;
         Ok(())
     }
 
+    pub fn clear_flag(conn: &Connection, task_id: &str, flag: &str) -> Result<()> {
+        conn.execute("DELETE FROM download_flags WHERE task_id = ?1 AND flag = ?2", params![task_id, flag])?;
+        Ok(())
+    }
+
     pub fn has_flag(conn: &Connection, task_id: &str, flag: &str) -> bool {
         conn.query_row("SELECT 1 FROM download_flags WHERE task_id = ?1 AND flag = ?2", params![task_id, flag], |_| Ok(()))
             .is_ok()
@@ -1012,6 +1076,87 @@ mod tests {
         assert_eq!(reloaded.max_active_downloads, 5);
         assert_eq!(reloaded.default_connections, 16);
         assert_eq!(reloaded.theme, "light");
+    }
+
+    #[test]
+    fn pausing_never_changes_a_finished_download() {
+        let conn = setup_test_db();
+        for (id, status, changes) in [
+            ("done", DownloadStatus::Completed, false),
+            ("failed", DownloadStatus::Failed, false),
+            ("run", DownloadStatus::Downloading, true),
+            ("wait", DownloadStatus::Queued, true),
+        ] {
+            let mut t = sample_task(id);
+            t.status = status;
+            Repository::save_download(&conn, &t).unwrap();
+            assert_eq!(Repository::pause_unfinished(&conn, id, 1).unwrap(), changes, "{id}");
+            let after = Repository::get_download(&conn, id).unwrap().unwrap().status;
+            assert_eq!(after, if changes { DownloadStatus::Paused } else { status }, "{id}");
+        }
+    }
+
+    #[test]
+    fn what_the_schedule_paused_is_remembered_on_disk_and_resumed_per_queue() {
+        let dir = std::env::temp_dir().join(format!("nexdrop_sched_{}", uuid::Uuid::new_v4()));
+        let db = dir.join("t.db");
+        {
+            let conn = Repository::open_or_create(&db).unwrap();
+            for (id, queue, flagged) in [("a", "night", true), ("by-user", "night", false), ("other", "main", true)] {
+                let mut t = sample_task(id);
+                t.status = DownloadStatus::Paused;
+                t.queue_id = queue.into();
+                Repository::save_download(&conn, &t).unwrap();
+                if flagged {
+                    Repository::set_flag(&conn, id, Repository::SCHEDULE_PAUSED).unwrap();
+                }
+            }
+        }
+        // A new connection: what a restart sees.
+        let conn = Repository::open_or_create(&db).unwrap();
+        let status = |id: &str| Repository::get_download(&conn, id).unwrap().unwrap().status;
+        assert_eq!(Repository::resume_schedule_paused(&conn, "night", 5).unwrap(), 1);
+        assert_eq!(status("a"), DownloadStatus::Queued);
+        assert_eq!(status("by-user"), DownloadStatus::Paused, "the user paused this one");
+        assert_eq!(status("other"), DownloadStatus::Paused, "another queue");
+        assert!(!Repository::has_flag(&conn, "a", Repository::SCHEDULE_PAUSED));
+        assert!(Repository::has_flag(&conn, "other", Repository::SCHEDULE_PAUSED));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_downloads_that_shared_a_partial_file_are_separated() {
+        let conn = setup_test_db();
+        let add = |id: &str, name: &str, bytes: i64, status: DownloadStatus| {
+            let mut t = sample_task(id);
+            t.filename = name.into();
+            t.temp_path = format!("C:/dl/{name}.nexpart");
+            t.downloaded_bytes = bytes;
+            t.status = status;
+            Repository::save_download(&conn, &t).unwrap();
+        };
+        // Only one of these ever wrote: it keeps its data.
+        add("one", "x.bin", 500, DownloadStatus::Paused);
+        add("two", "x.bin", 0, DownloadStatus::Queued);
+        // Both of these wrote to the same file: both start over.
+        add("three", "y.bin", 500, DownloadStatus::Paused);
+        add("four", "Y.bin", 700, DownloadStatus::Failed);
+        // Not shared, and finished: untouched.
+        add("solo", "z.bin", 9, DownloadStatus::Paused);
+        add("done", "z.bin", 9, DownloadStatus::Completed);
+
+        let mixed = Repository::separate_shared_partials(&conn).unwrap();
+        assert_eq!(mixed.len(), 1);
+        assert!(mixed[0].to_string_lossy().to_lowercase().ends_with("y.bin.nexpart"));
+        let get = |id: &str| Repository::get_download(&conn, id).unwrap().unwrap();
+        assert_eq!((get("one").temp_path.as_str(), get("one").downloaded_bytes), ("C:/dl/x.bin.nexpart", 500));
+        assert_ne!(get("two").temp_path, get("one").temp_path);
+        assert_ne!(get("three").temp_path, get("four").temp_path);
+        assert_eq!((get("three").downloaded_bytes, get("four").downloaded_bytes), (0, 0));
+        assert_eq!(get("solo").temp_path, "C:/dl/z.bin.nexpart");
+        assert_eq!(get("solo").downloaded_bytes, 9);
+        assert!(Repository::separate_shared_partials(&conn).unwrap().is_empty(), "nothing left to separate");
     }
 
     #[test]

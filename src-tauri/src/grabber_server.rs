@@ -296,6 +296,7 @@ async fn handle_download(body: &str, app: &AppHandle, mgr: &Arc<DownloadManager>
         user_agent: grab.user_agent,
         referer: grab.referer,
         custom_headers,
+        headers_from: None, // the browser gave these cookies for this very link
         expected_checksum: grab.expected_checksum,
         mirrors: None,
         min_chunk_size: None,

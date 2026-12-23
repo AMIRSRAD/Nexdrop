@@ -281,6 +281,65 @@ async fn single_connection_ranged_download_works() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two different files with the same name, in the same folder, at the same time.
+#[tokio::test]
+async fn downloads_with_the_same_name_never_mix() {
+    use nexdrop_lib::engine::downloader::new_part_path;
+    for (len_a, len_b) in [(1_500_000usize, 1_500_000usize), (1_500_000, 1_000_000)] {
+        let a = patterned(len_a);
+        let b: Vec<u8> = patterned(len_b).iter().map(|x| x ^ 0x5a).collect();
+        let slow = Mode::Slow { chunk: 32 * 1024, delay_ms: 10 };
+        let (sa, sb) = (start_server(a.clone(), slow).await, start_server(b.clone(), slow).await);
+        let dir = temp_dir("same_name");
+        let engine = fast_engine();
+        let task = |url: String, len: usize, id: &str| {
+            let mut t = make_task(&url, &dir, len, "download.bin", 4);
+            t.id = id.to_string();
+            t.temp_path = new_part_path(&dir, "download.bin", id).to_string_lossy().to_string();
+            t
+        };
+        let (ra, rb) = tokio::join!(run(&engine, task(sa.url("x"), len_a, "aaaa-1")), run(&engine, task(sb.url("x"), len_b, "bbbb-2")));
+        let (ra, rb) = (ra.unwrap(), rb.unwrap());
+        assert_ne!(ra.filename, rb.filename);
+        assert_file_equals(&dir, &ra, &a);
+        assert_file_equals(&dir, &rb, &b);
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A paused download's partial data is never picked up by another file of the same name.
+#[tokio::test]
+async fn a_paused_download_is_untouched_by_another_of_the_same_name() {
+    use nexdrop_lib::engine::downloader::new_part_path;
+    let a = patterned(2_000_000);
+    let b: Vec<u8> = a.iter().map(|x| x ^ 0x5a).collect();
+    let sa = start_server(a.clone(), Mode::Slow { chunk: 32 * 1024, delay_ms: 20 }).await;
+    let sb = start_server(b.clone(), Mode::Normal).await;
+    let dir = temp_dir("same_name_paused");
+    let engine = fast_engine();
+    let task = |url: String, id: &str| {
+        let mut t = make_task(&url, &dir, a.len(), "download.bin", 4);
+        t.id = id.to_string();
+        t.temp_path = new_part_path(&dir, "download.bin", id).to_string_lossy().to_string();
+        t
+    };
+    let (tx, rx) = watch::channel(false);
+    let (e, t) = (engine.clone(), task(sa.url("x"), "aaaa-1"));
+    let running = tokio::spawn(async move { e.run_download(t, rx, |_| {}).await });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    tx.send(true).unwrap();
+    let paused = running.await.unwrap().unwrap();
+    assert_eq!(paused.status, DownloadStatus::Paused);
+    assert!(paused.downloaded_bytes > 0);
+
+    let other = run(&engine, task(sb.url("x"), "bbbb-2")).await.unwrap();
+    assert_file_equals(&dir, &other, &b);
+    let resumed = run(&engine, paused).await.unwrap();
+    assert_file_equals(&dir, &resumed, &a);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Resume skips what the progress map says is already on disk.
 #[tokio::test]
 async fn resume_continues_from_the_saved_progress_map() {

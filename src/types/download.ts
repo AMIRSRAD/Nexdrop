@@ -204,6 +204,8 @@ export interface AddDownloadRequest {
   custom_proxy_url?: string;
   /** Extra request headers (e.g. Cookie / Authorization imported from cURL). */
   custom_headers?: Record<string, string>;
+  /** The page or link the headers came from: they are only sent to links on the same site. */
+  headers_from?: string;
   queue_id?: string;
   /** Add to the queue without starting it now. */
   hold?: boolean;
@@ -307,6 +309,8 @@ export interface BrowserRequest {
   userAgent?: string;
   /** Private request headers (the browser's cookies for the link). */
   headers?: Record<string, string>;
+  /** The page or link the headers belong to (they never go to another site). */
+  headersFrom?: string;
   checksum?: string;
 }
 

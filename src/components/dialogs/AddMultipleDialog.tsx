@@ -139,10 +139,11 @@ const AddMultipleBody: React.FC<Omit<AddMultipleDialogProps, 'open'>> = ({ initi
     const base = {
       destination_path: destination.trim() || undefined,
       connections: settings.default_connections || 8,
-      // From the browser: the page it was on and the login it used (host-limited by the engine).
+      // From the browser: the page it was on and the login it used (only sent to links on that same site).
       referer: initialRequest?.referer,
       user_agent: initialRequest?.userAgent,
       custom_headers: initialRequest?.headers && Object.keys(initialRequest.headers).length ? initialRequest.headers : undefined,
+      headers_from: initialRequest?.headers ? (initialRequest.headersFrom ?? '') : undefined,
     };
     if (tab === 'paste') return pastedUrls.map((url) => ({ url, ...base }));
     if (tab === 'pattern') return patternUrls.map((url) => ({ url, ...base }));

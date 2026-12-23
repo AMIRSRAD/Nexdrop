@@ -58,6 +58,10 @@ jobs:
       - name: Unit tests
         run: cargo test --lib --manifest-path src-tauri/Cargo.toml
 
+      - name: Download, streaming and torrent tests
+        if: runner.os == 'Windows'
+        run: cargo test --test download_integration_test --test stream_test --test torrent_test --manifest-path src-tauri/Cargo.toml
+
       - name: Build installer
         run: pnpm tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}' --bundles ${{ matrix.bundles }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 

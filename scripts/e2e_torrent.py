@@ -239,7 +239,23 @@ def main():
         after = next(t for t in ui.invoke('get_all_downloads_cmd')['ok'] if t['id'] == task['id'])
         check('sharing: start sharing again', 'err' not in start and after.get('seeding') is True, (start, after.get('seeding')))
 
-        # ---- removal
+        # ---- removal: the files stay unless deleting them was asked for
+        rm = ui.invoke('delete_download_cmd', {'id': task['id'], 'deleteFile': False})
+        gone = not any(t['id'] == task['id'] for t in ui.invoke('get_all_downloads_cmd')['ok'])
+        check('remove: taken off the list, finished files stay', 'err' not in rm and gone
+              and os.path.exists(movie) and open(movie, 'rb').read() == blob(24_000_000, 1) and os.path.exists(cover), rm)
+
+        # ---- the same torrent again, elsewhere, then removed together with its files
+        dest2 = os.path.join(dest, 'second')
+        os.makedirs(dest2)
+        task = ui.invoke('add_torrent_cmd', {'req': {'info_hash': info['info_hash'], 'source': magnet, 'destination_path': dest2, 'selected_files': wanted}}).get('ok')
+        check('add: it can be added again after removing it', bool(task), task)
+        folder = os.path.join(dest2, 'Nexdrop Swarm Test')
+        movie, cover = os.path.join(folder, 'movie.bin'), os.path.join(folder, 'cover.bin')
+        deadline = time.time() + 60
+        while time.time() < deadline and not any(t['id'] == task['id'] and t['status'] == 'completed' for t in ui.invoke('get_all_downloads_cmd')['ok']):
+            time.sleep(1)
+        check('download: completed again', os.path.exists(movie) and open(movie, 'rb').read() == blob(24_000_000, 1))
         rm = ui.invoke('delete_download_cmd', {'id': task['id'], 'deleteFile': True})
         gone = not any(t['id'] == task['id'] for t in ui.invoke('get_all_downloads_cmd')['ok'])
         check('remove: deleted from the list', 'err' not in rm and gone, rm)

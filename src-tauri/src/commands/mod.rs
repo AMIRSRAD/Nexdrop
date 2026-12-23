@@ -19,8 +19,10 @@ pub async fn probe_url_cmd(
     referer: Option<String>,
     user_agent: Option<String>,
     headers: Option<HashMap<String, String>>,
+    headers_from: Option<String>,
 ) -> Result<UrlProbeResult, String> {
-    let probe = state.probe_with_settings(&url, referer, user_agent, headers.unwrap_or_default()).await?;
+    let headers = crate::engine::auth::headers_for_link(headers.unwrap_or_default(), headers_from.as_deref(), &url);
+    let probe = state.probe_with_settings(&url, referer, user_agent, headers).await?;
     let settings = state.get_settings();
 
     Ok(UrlProbeResult {
@@ -330,6 +332,7 @@ pub async fn parse_curl_command_cmd(curl: String) -> Result<AddDownloadRequest, 
         user_agent,
         referer,
         custom_headers: if headers.is_empty() { None } else { Some(headers) },
+        headers_from: None,
         expected_checksum: None,
         mirrors: None,
         min_chunk_size: None,
