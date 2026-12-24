@@ -54,6 +54,8 @@ struct Behavior {
     /// gets (with this per-mille chance) the data from the *next* slice boundary instead,
     /// under a header that claims the requested start, and the answer ends short.
     slice_bug_permille: u64,
+    /// Serve data that never repeats, like an archive or video (the usual pattern does).
+    compressed: bool,
 }
 
 #[derive(Default)]
@@ -109,8 +111,21 @@ fn payload(len: usize) -> Arc<Vec<u8>> {
     Arc::new((0..len).map(|i| ((i * 31 + i / 4099) % 251) as u8).collect())
 }
 
+fn compressed_payload(len: usize) -> Arc<Vec<u8>> {
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(len);
+    Arc::new(out)
+}
+
 async fn start_lab(len: usize, b: Behavior) -> (Lab, Arc<Vec<u8>>) {
-    let data = payload(len);
+    let data = if b.compressed { compressed_payload(len) } else { payload(len) };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let stats = Arc::new(Stats::default());
@@ -592,6 +607,70 @@ async fn lab_slice_cdn_is_never_corrupt() {
             lab.stats.wrong_answers.load(Ordering::SeqCst)
         ),
     );
+    assert!(o.ok, "{:?}", o.error);
+}
+
+/// Finishes a download whose saved progress says all but the first `missing` bytes are there, but where the `wrong`
+/// stretches (`start..end`) hold the next slice's data. The server mangles every range that
+/// begins mid-slice and crosses a boundary, the check's own requests included.
+async fn finish_damaged(missing: usize, wrong: &[(usize, usize)], remembered: bool) -> Outcome {
+    const SLICE: usize = 4 * MIB;
+    let (lab, data) = start_lab(24 * MIB + 777, Behavior { slice_bug_permille: 1000, compressed: true, ..Default::default() }).await;
+    let url = format!("{}/f.bin", lab.base);
+    let t = task(&url, &url, data.len(), 4, true);
+    let dir = std::path::PathBuf::from(&t.destination_path);
+    let mut have = data.to_vec();
+    for &(s, e) in wrong {
+        let next = (s / SLICE + 1) * SLICE;
+        have[s..e].copy_from_slice(&data[next..next + e - s]);
+    }
+    std::fs::write(dir.join("lab.bin.nexpart"), &have).unwrap();
+    let risky = if remembered { wrong.to_vec() } else { vec![] };
+    let map = serde_json::json!({ "version": 1, "total": data.len(), "done": [[missing, data.len()]], "risky": risky });
+    std::fs::write(dir.join("lab.bin.nexpart.map"), map.to_string()).unwrap();
+
+    let started = Instant::now();
+    let (_tx, rx) = watch::channel(false);
+    let res = tokio::time::timeout(Duration::from_secs(60), DownloadEngine::new().run_download(t, rx, |_| {})).await;
+    let error = match res {
+        Err(_) => Some("timed out".to_string()),
+        Ok(Err(e)) => Some(e),
+        Ok(Ok(_)) => {
+            let got = std::fs::read(dir.join("lab.bin")).unwrap_or_default();
+            if got.len() != data.len() {
+                Some(format!("size {} != {}", got.len(), data.len()))
+            } else {
+                got.iter().zip(data.iter()).position(|(a, b)| a != b).map(|at| format!("corrupt from byte {at}"))
+            }
+        }
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    Outcome { ok: error.is_none(), secs: started.elapsed().as_secs_f64(), error }
+}
+
+/// Damage just before a slice boundary is found, although asking for the bytes there in the
+/// obvious way gets a broken answer from this server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn damage_just_before_a_slice_boundary_is_repaired() {
+    let b = 8 * MIB;
+    let o = finish_damaged(MIB, &[(b - 10_000, b - 4_000)], false).await;
+    assert!(o.ok, "{:?}", o.error);
+}
+
+/// Damage too short to recognise is still found after a restart, because the saved
+/// progress remembers which responses began mid-slice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn short_damage_is_repaired_after_a_restart() {
+    let b = 12 * MIB;
+    let o = finish_damaged(MIB, &[(b - 9_000, b - 8_900), (b + 70_000, b + 70_050)], true).await;
+    assert!(o.ok, "{:?}", o.error);
+}
+
+/// Everything was on disk but the app closed before the final check: it still happens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_complete_but_unchecked_file_is_still_checked() {
+    let b = 8 * MIB;
+    let o = finish_damaged(0, &[(b + 100_000, b + 900_000)], true).await;
     assert!(o.ok, "{:?}", o.error);
 }
 

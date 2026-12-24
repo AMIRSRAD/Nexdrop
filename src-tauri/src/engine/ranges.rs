@@ -15,9 +15,25 @@ pub type Range = (u64, u64);
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DoneMap {
     ranges: Vec<Range>,
+    /// What came from responses that began inside a slice (see [`SLICE_ALIGN`]). They are
+    /// checked against the server when the file is complete, so they are saved with the
+    /// progress: a pause or restart in between must not make them look safe.
+    risky: Vec<Range>,
 }
 
 impl DoneMap {
+    pub fn risky(&self) -> &[Range] {
+        &self.risky
+    }
+
+    /// Records a response that began inside a slice, or how far it got.
+    pub fn note_risky(&mut self, start: u64, end: u64) {
+        match self.risky.iter_mut().rev().find(|r| r.0 == start) {
+            Some(r) => r.1 = end,
+            None => self.risky.push((start, end)),
+        }
+    }
+
     pub fn from_ranges(mut ranges: Vec<Range>) -> Self {
         ranges.retain(|(s, e)| s < e);
         ranges.sort_unstable();
@@ -108,6 +124,8 @@ impl DoneMap {
             }
         }
         self.ranges = out;
+        // Fetched again, so what the old response sent no longer matters.
+        self.risky.retain(|&(s, e)| s < start || e > end);
     }
 
     /// Drops anything beyond `total` (a defence against a corrupt sidecar).
@@ -143,10 +161,12 @@ pub fn aligned_cut(cut: u64, lo: u64, hi: u64, min: u64) -> u64 {
 /// Finds stretches that hold a copy of the data at the next slice boundary: the exact
 /// fingerprint of a CDN answering a mid-slice range with the next slice. For every
 /// boundary `b`, the first 4 KiB at `b` is looked for in `(b - slice, b)`; compressed or
-/// random data never repeats there by chance. Returns each copy as `start..end`.
+/// random data never repeats there by chance. A copy shorter than that is found when it
+/// runs up to the boundary. Returns each copy as `start..end`; they are only suspects.
 /// `read(offset, len)` returns the file's bytes (fewer only at the end of the file).
 pub fn find_slice_copies(total: u64, slice: u64, mut read: impl FnMut(u64, usize) -> Vec<u8>) -> Vec<Range> {
     const PROBE: usize = 4096;
+    const SHORTEST: usize = 16;
     let mut out = Vec::new();
     let mut b = slice;
     while b + PROBE as u64 <= total {
@@ -177,6 +197,8 @@ pub fn find_slice_copies(total: u64, slice: u64, mut read: impl FnMut(u64, usize
                     }
                 }
                 out.push((s, (s + n).min(b)));
+            } else if let Some(n) = (SHORTEST..PROBE).rev().find(|&n| before.ends_with(&probe[..n]) && probe[..n].iter().any(|&x| x != probe[0])) {
+                out.push((b - n as u64, b));
             }
         }
         b += slice;
@@ -229,6 +251,8 @@ struct MapFile {
     version: u32,
     total: u64,
     done: Vec<Range>,
+    #[serde(default)]
+    risky: Vec<Range>,
 }
 
 /// Loads the saved progress, but only if it was written for a file of the
@@ -241,13 +265,14 @@ pub fn load_map(path: &Path, total: u64) -> Option<DoneMap> {
     }
     let mut map = DoneMap::from_ranges(file.done);
     map.clamp(total);
+    map.risky = file.risky.into_iter().filter(|&(s, e)| s < e && s < total).map(|(s, e)| (s, e.min(total))).collect();
     Some(map)
 }
 
 /// Writes the map atomically (temp file + rename) so a crash can never leave
 /// a half-written sidecar behind.
 pub fn save_map(path: &Path, total: u64, map: &DoneMap) -> io::Result<()> {
-    let body = serde_json::to_string(&MapFile { version: 1, total, done: map.ranges().to_vec() })
+    let body = serde_json::to_string(&MapFile { version: 1, total, done: map.ranges().to_vec(), risky: map.risky.clone() })
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
     let tmp = path.with_extension("map.tmp");
     std::fs::write(&tmp, body)?;
@@ -338,6 +363,31 @@ mod tests {
         data[s..s + n].copy_from_slice(&copy);
         let found = find_slice_copies(data.len() as u64, slice, |o, k| data[o as usize..(o as usize + k).min(data.len())].to_vec());
         assert_eq!(found, vec![(s as u64, (s + n) as u64)]);
+
+        // Only the last 900 bytes before a boundary are wrong.
+        let (b, n) = (4 * slice as usize, 900usize);
+        let copy = data[b..b + n].to_vec();
+        data[b - n..b].copy_from_slice(&copy);
+        let found = find_slice_copies(data.len() as u64, slice, |o, k| data[o as usize..(o as usize + k).min(data.len())].to_vec());
+        assert_eq!(found[1], ((b - n) as u64, b as u64));
+    }
+
+    #[test]
+    fn risky_stretches_are_saved_with_the_progress() {
+        let path = std::env::temp_dir().join(format!("nexdrop_risky_{}.map", uuid::Uuid::new_v4()));
+        let mut map = DoneMap::from_ranges(vec![(0, 5000)]);
+        map.note_risky(1000, 9000); // where it was going
+        map.note_risky(1000, 4000); // where it ended
+        map.note_risky(4500, 5000);
+        save_map(&path, 10_000, &map).unwrap();
+        assert_eq!(load_map(&path, 10_000).unwrap().risky(), &[(1000, 4000), (4500, 5000)]);
+        map.remove(1000, 4000);
+        assert_eq!(map.risky(), &[(4500, 5000)]);
+        // Progress saved by an older version.
+        std::fs::write(&path, r#"{"version":1,"total":10000,"done":[[0,5000]]}"#).unwrap();
+        let old = load_map(&path, 10_000).unwrap();
+        assert_eq!((old.covered(), old.risky().len()), (5000, 0));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

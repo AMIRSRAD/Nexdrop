@@ -573,13 +573,14 @@ impl DownloadEngine {
         let mut urls = vec![task.url.clone()];
         urls.extend(task.mirrors.iter().filter(|m| !m.trim().is_empty()).cloned());
 
+        let earlier_risky = done.risky().to_vec();
         let done = Arc::new(Mutex::new(done));
         let (writer_tx, writer_rx) = mpsc::channel::<WriterMsg>(32);
         let (cancel_tx, _) = watch::channel(false);
         let writer = spawn_writer(file.clone(), done.clone(), writer_rx);
 
         let shared = Arc::new(Shared {
-            responses: Mutex::new(Vec::new()),
+            responses: Mutex::new(earlier_risky),
             notes: Mutex::new(Vec::new()),
             host: task.final_url.as_deref().filter(|u| !u.is_empty()).and_then(host_key).or_else(|| host_key(&task.url)),
             per_host: self.per_host,
@@ -780,7 +781,8 @@ impl DownloadEngine {
                 }
                 // Spot-check the finished file against the server; anything that does not
                 // match is forgotten and fetched again.
-                if total >= VERIFY_MIN_BYTES && shared.range_ok.load(Ordering::Relaxed) {
+                // Also when everything was already on disk: the app may have closed before this check.
+                if total >= VERIFY_MIN_BYTES && (shared.range_ok.load(Ordering::Relaxed) || resumed) {
                     on_progress(DownloadProgressEvent {
                         phase: Some("verifying".to_string()),
                         notes: std::mem::take(&mut *shared.notes.lock()),
@@ -792,8 +794,10 @@ impl DownloadEngine {
                         status: DownloadStatus::Downloading,
                         segments: vec![],
                     });
-                    let damaged = find_damage(&shared, &file, total).await;
-                    let note = if damaged.is_empty() {
+                    let (damaged, unchecked) = find_damage(&shared, &file, total).await;
+                    let note = if damaged.is_empty() && unchecked > 0 {
+                        format!("Checked against the server, except {unchecked} part(s) it did not answer for")
+                    } else if damaged.is_empty() {
                         "Verified: the file matches the server".to_string()
                     } else {
                         let bytes: u64 = damaged.iter().map(|(s, e)| e - s).sum();
@@ -905,7 +909,9 @@ async fn fetch_sample(shared: &Shared, offset: u64, len: usize) -> Option<Vec<u8
         if first != Some(offset) {
             continue;
         }
-        let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(20), resp.bytes()).await else { continue };
+        // Up to 4 MiB when it has to start on a slice boundary: give slow lines time.
+        let limit = Duration::from_secs(20 + (len / (64 * 1024)) as u64);
+        let Ok(Ok(bytes)) = tokio::time::timeout(limit, resp.bytes()).await else { continue };
         if bytes.len() == len {
             return Some(bytes.to_vec());
         }
@@ -913,15 +919,83 @@ async fn fetch_sample(shared: &Shared, offset: u64, len: usize) -> Option<Vec<u8
     None
 }
 
-/// Compares samples of the finished file with what the server serves now. Samples sit
-/// on slice boundaries (so the check itself never asks for a mid-slice range), one at
-/// least every 4 MiB, plus the start of any response too short to contain a boundary.
-/// Returns the stretches to fetch again: exactly the responses that covered a bad
-/// sample, or the neighbourhood of the sample when no response is known (resumed data).
-async fn find_damage(shared: &Arc<Shared>, file: &Arc<std::fs::File>, total: u64) -> Vec<Range> {
+/// The same bytes, asked for from the slice boundary before them: a server that answers
+/// mid-slice ranges wrongly gets this one right.
+async fn fetch_sample_aligned(shared: &Shared, offset: u64, len: usize) -> Option<Vec<u8>> {
+    let from = offset - offset % SLICE_ALIGN;
+    let mut bytes = fetch_sample(shared, from, (offset - from) as usize + len).await?;
+    Some(bytes.split_off((offset - from) as usize))
+}
+
+/// After this many samples without an answer the server has stopped cooperating.
+const VERIFY_MAX_UNANSWERED: usize = 8;
+
+/// Does our copy match the server at this sample? `None` if the server would not say.
+async fn sample_matches(shared: &Shared, unanswered: &AtomicUsize, offset: u64, mine: &[u8]) -> Option<bool> {
+    let given_up = || unanswered.load(Ordering::Relaxed) >= VERIFY_MAX_UNANSWERED;
+    let mid_slice = offset % SLICE_ALIGN != 0;
+    for attempt in 1..=4u32 {
+        match fetch_sample(shared, offset, mine.len()).await {
+            Some(theirs) if theirs == mine => return Some(true),
+            // The check itself may have been answered wrongly: ask again the safe way below.
+            Some(_) if mid_slice => break,
+            Some(_) => return Some(false),
+            None if given_up() => return None,
+            None => tokio::time::sleep(backoff_delay(shared.retry_base, attempt, None).min(Duration::from_secs(4))).await,
+        }
+    }
+    if mid_slice {
+        for attempt in 1..=4u32 {
+            if let Some(theirs) = fetch_sample_aligned(shared, offset, mine.len()).await {
+                return Some(theirs == mine);
+            }
+            if given_up() {
+                return None;
+            }
+            tokio::time::sleep(backoff_delay(shared.retry_base, attempt, None).min(Duration::from_secs(4))).await;
+        }
+    }
+    unanswered.fetch_add(1, Ordering::Relaxed);
+    None
+}
+
+/// Where to compare the finished file with the server (`start..end`, sorted): at slice
+/// boundaries at least every 4 MiB, at the very end, and wherever a response began inside a
+/// slice or a copied slice was found (a wrong answer is wrong from its first byte). No sample
+/// crosses a slice boundary: that is the very request such a server answers wrongly.
+fn sample_plan(total: u64, responses: &[Range], suspects: &[Range]) -> Vec<Range> {
     let len = VERIFY_SAMPLE_BYTES as u64;
-    if total < len * 2 {
-        return Vec::new();
+    let next_boundary = |o: u64| o - o % SLICE_ALIGN + SLICE_ALIGN;
+    let sample = |o: u64| (o, (o + len).min(next_boundary(o)).min(total));
+    let per = (total / VERIFY_MAX_SAMPLES).max(SLICE_ALIGN);
+    let step = per.div_ceil(SLICE_ALIGN) * SLICE_ALIGN;
+    let mut plan: Vec<Range> = (0u64..).map(|k| k * step).take_while(|&o| o < total).map(sample).collect();
+    for &(s, e) in responses.iter().filter(|r| r.0 % SLICE_ALIGN != 0).chain(suspects) {
+        if s >= total {
+            continue;
+        }
+        plan.push(sample(s));
+        if e > next_boundary(s) && next_boundary(s) < total {
+            plan.push(sample(next_boundary(s)));
+        }
+    }
+    let tail = total.saturating_sub(len);
+    plan.push(sample(tail));
+    if next_boundary(tail) < total {
+        plan.push(sample(next_boundary(tail)));
+    }
+    plan.sort_unstable();
+    plan.dedup();
+    plan
+}
+
+/// Compares samples of the finished file with what the server serves now (see
+/// [`sample_plan`]). Returns the stretches to fetch again: exactly the responses that covered
+/// a bad sample, or the neighbourhood of the sample when no response is known (resumed data);
+/// and how many samples the server gave no answer for.
+async fn find_damage(shared: &Arc<Shared>, file: &Arc<std::fs::File>, total: u64) -> (Vec<Range>, usize) {
+    if total < VERIFY_SAMPLE_BYTES as u64 * 2 {
+        return (Vec::new(), 0);
     }
     let responses = shared.responses.lock().clone();
 
@@ -943,68 +1017,51 @@ async fn find_damage(shared: &Arc<Shared>, file: &Arc<std::fs::File>, total: u64
     .unwrap_or_default();
     suspects.truncate(VERIFY_MAX_SAMPLES as usize);
 
-    let per = (total / VERIFY_MAX_SAMPLES).max(SLICE_ALIGN);
-    let step = per.div_ceil(SLICE_ALIGN) * SLICE_ALIGN;
-    let mut offsets: Vec<u64> = (0u64..).map(|k| k * step).take_while(|o| o + len <= total).collect();
-    // The start of every response that began mid-slice: a wrong answer is wrong from there.
-    for &(s, _) in &responses {
-        if s % SLICE_ALIGN != 0 && s + len <= total {
-            offsets.push(s);
-        }
-    }
-    for &(s, _) in &suspects {
-        offsets.push(s.min(total - len));
-    }
-    offsets.push(total - len);
-    offsets.sort_unstable();
-    offsets.dedup();
-
-    let results: Vec<(usize, Option<bool>)> = futures_util::stream::iter(offsets.iter().copied().enumerate())
-        .map(|(i, offset)| {
-            let shared = shared.clone();
-            let file = file.clone();
+    let plan = sample_plan(total, &responses, &suspects);
+    let unanswered = Arc::new(AtomicUsize::new(0));
+    let results: Vec<(usize, Option<bool>)> = futures_util::stream::iter(plan.iter().copied().enumerate())
+        .map(|(i, (from, to))| {
+            let (shared, file, unanswered) = (shared.clone(), file.clone(), unanswered.clone());
             async move {
-                let host_slot = HostSlot::acquire_wait(&shared).await;
-                let theirs = fetch_sample(&shared, offset, VERIFY_SAMPLE_BYTES).await;
-                drop(host_slot);
-                let Some(theirs) = theirs else { return (i, None) };
                 let read = tokio::task::spawn_blocking(move || {
-                    let mut mine = vec![0u8; VERIFY_SAMPLE_BYTES];
-                    read_exact_at(&file, &mut mine, offset).map(|_| mine)
+                    let mut mine = vec![0u8; (to - from) as usize];
+                    read_exact_at(&file, &mut mine, from).map(|_| mine)
                 })
                 .await;
-                match read {
-                    Ok(Ok(mine)) => (i, Some(mine == theirs)),
-                    _ => (i, None),
-                }
+                let Ok(Ok(mine)) = read else { return (i, None) };
+                let host_slot = HostSlot::acquire_wait(&shared).await;
+                let verdict = sample_matches(&shared, &unanswered, from, &mine).await;
+                drop(host_slot);
+                (i, verdict)
             }
         })
         .buffer_unordered(VERIFY_PARALLEL)
         .collect()
         .await;
 
+    let unchecked = results.iter().filter(|(_, v)| v.is_none()).count();
     let mut bad: Vec<Range> = Vec::new();
     for (i, verdict) in results {
         if verdict != Some(false) {
             continue;
         }
-        let o = offsets[i];
-        let culprits: Vec<Range> = responses.iter().copied().filter(|&(s, e)| s < o + len && e > o).collect();
+        let (from, to) = plan[i];
+        let culprits: Vec<Range> = responses.iter().copied().filter(|&(s, e)| s < to && e > from).collect();
         if !culprits.is_empty() {
             bad.extend(culprits);
             continue;
         }
         // No response known (data from an earlier session): a confirmed suspect is exact,
         // otherwise everything up to the neighbouring samples is suspect.
-        if let Some(&(s, e)) = suspects.iter().find(|&&(s, e)| s <= o && o < e.max(s + 1)) {
+        if let Some(&(s, e)) = suspects.iter().find(|&&(s, e)| s <= from && from < e.max(s + 1)) {
             bad.push((s - s % (64 * 1024), (e + 64 * 1024).min(total)));
         } else {
-            let from = if i == 0 { 0 } else { offsets[i - 1] + len };
-            let to = offsets.get(i + 1).copied().map(|n| n + len).unwrap_or(total);
-            bad.push((from, to.min(total)));
+            let before = if i == 0 { 0 } else { plan[i - 1].1.min(from) };
+            let after = plan.get(i + 1).map(|n| n.1).unwrap_or(total);
+            bad.push((before, after.max(to)));
         }
     }
-    bad
+    (bad, unchecked)
 }
 
 // ───────────────────────────── shared state ─────────────────────────────
@@ -1350,6 +1407,9 @@ impl Drop for ResponseLog {
     fn drop(&mut self) {
         if self.end > self.start {
             self.shared.responses.lock().push((self.start, self.end));
+            if self.start % SLICE_ALIGN != 0 && !self.shared.slice_strict {
+                self.shared.done.lock().note_risky(self.start, self.end);
+            }
         }
     }
 }
@@ -1788,6 +1848,10 @@ async fn attempt(
             return AttemptEnd::Complete;
         }
 
+        if log.end == log.start && log.start % SLICE_ALIGN != 0 && !shared.slice_strict {
+            // Before any of it can be saved as done: if the app is killed now, this is still checked later.
+            shared.done.lock().note_risky(log.start, st.end);
+        }
         buf.push(offset, &chunk[..take as usize]);
         log.end = offset + take;
         shared.received.fetch_add(take, Ordering::Relaxed);
@@ -1982,6 +2046,19 @@ pub(crate) fn file_name_of(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_sample_crosses_a_slice_boundary() {
+        let total = 40 * SLICE_ALIGN + 5_000;
+        let b = 7 * SLICE_ALIGN;
+        // A response that began 300 bytes before a boundary, and one well inside a slice.
+        let plan = sample_plan(total, &[(b - 300, b + 90_000), (b + 1_000_000, b + 1_000_400)], &[(b - 20, b)]);
+        assert!(plan.iter().all(|&(s, e)| s < e && e <= total && s / SLICE_ALIGN == (e - 1) / SLICE_ALIGN), "{plan:?}");
+        for start in [0, b - 300, b - 20, b, b + 1_000_000, 40 * SLICE_ALIGN] {
+            assert!(plan.iter().any(|r| r.0 == start), "nothing checked at {start}");
+        }
+        assert_eq!(plan.iter().map(|r| r.1).max(), Some(total));
+    }
 
     #[test]
     fn parses_content_range() {

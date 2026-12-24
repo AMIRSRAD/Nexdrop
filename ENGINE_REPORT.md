@@ -131,9 +131,15 @@ does now:
   slice's first 4 KiB inside the slice before it), compared against the server at samples on slice
   boundaries and at the start of every response that began mid-slice, and any wrong response is
   downloaded again (up to three times, then the download fails with a clear message).
+- No comparison crosses a slice boundary, and a mid-slice one that differs is asked again from the
+  boundary: before 1.8.2 the check's own request could get a broken answer there and was then skipped,
+  which let the damage through. Mid-slice responses are remembered in the `.map` file, so a pause or restart does not
+  hide them. Samples the server doesn't answer for are retried, then named in the download's activity.
 - A host caught doing this is only asked for whole slices from then on.
 - Lab tests: `lab_slice_cdn_is_never_corrupt` (a server that mangles every mid-slice range, sometimes
-  cut short, on a flaky link) and `lab_ranges_start_on_slice_boundaries`.
+  cut short, on a flaky link), `lab_ranges_start_on_slice_boundaries`, and two quick ones with damage
+  put in place beforehand (`damage_just_before_a_slice_boundary_is_repaired`,
+  `short_damage_is_repaired_after_a_restart`).
 - `scripts/find_shifted.py` and `scripts/repair_parts.py` find and repair files downloaded by older versions.
 
 **Several network adapters.** Each selected adapter gets its own client bound to its address, ranges
