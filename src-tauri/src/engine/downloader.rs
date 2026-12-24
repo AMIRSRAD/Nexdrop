@@ -173,18 +173,23 @@ impl DownloadEngine {
         engine
     }
 
-    /// Where a finished file goes: its own name (replacing what is there when asked to),
-    /// otherwise the first free "name (n).ext".
-    fn final_target(&self, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    /// Moves a finished file to its own name (replacing what is there when asked to),
+    /// otherwise to the first free "name (n).ext". Replacing is one step: if it fails
+    /// (the old file is open in another program), both files are still there.
+    pub(crate) async fn place_finished(&self, part: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
         if self.overwrite {
             let target = dir.join(name);
-            if target.is_file() {
-                std::fs::remove_file(&target)?;
-            }
-            std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&target)?;
-            return Ok(target);
+            return match tokio::fs::rename(part, &target).await {
+                Ok(()) => Ok(target),
+                Err(e) => Err(format!("Couldn't replace the existing file: {e}")),
+            };
         }
-        reserve_unique_path(dir, name)
+        let target = reserve_unique_path(dir, name).map_err(|e| format!("Cannot create the final file: {e}"))?;
+        if let Err(e) = tokio::fs::rename(part, &target).await {
+            let _ = tokio::fs::remove_file(&target).await;
+            return Err(format!("Failed to move the finished file into place: {e}"));
+        }
+        Ok(target)
     }
 
     /// A copy of this engine whose runs go out through the given network adapters.
@@ -314,12 +319,7 @@ impl DownloadEngine {
             }
         }
 
-        let final_path = self.final_target(final_dest.parent().unwrap_or(Path::new(".")), &file_name_of(&final_dest))
-            .map_err(|e| format!("Cannot create the final file: {e}"))?;
-        if let Err(e) = tokio::fs::rename(&part_file, &final_path).await {
-            let _ = tokio::fs::remove_file(&final_path).await;
-            return Err(format!("Failed to rename completed file: {e}"));
-        }
+        let final_path = self.place_finished(&part_file, final_dest.parent().unwrap_or(Path::new(".")), &file_name_of(&final_dest)).await?;
 
         finish_task(&mut task, &final_path);
         task.downloaded_bytes = task.downloaded_bytes.max(task.total_bytes);
@@ -831,12 +831,7 @@ impl DownloadEngine {
                 drop(shared);
                 drop(file);
 
-                let final_path = self.final_target(&dest_dir, &file_name_of(final_dest))
-                    .map_err(|e| RoundFailure::Failed(format!("Cannot create the final file: {e}")))?;
-                if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
-                    let _ = tokio::fs::remove_file(&final_path).await;
-                    return Err(RoundFailure::Failed(format!("Failed to move finished file into place: {e}")));
-                }
+                let final_path = self.place_finished(&part_path, &dest_dir, &file_name_of(final_dest)).await.map_err(RoundFailure::Failed)?;
                 let _ = tokio::fs::remove_file(&map_path).await;
 
                 finish_task(task, &final_path);

@@ -1,11 +1,13 @@
-"""End-to-end check, in the REAL app, of what 1.8.1 fixed.
+"""End-to-end check, in the REAL app, of what 1.8.1 and 1.8.2 fixed.
 
     pnpm tauri build   (or scripts/release.sh)
     python scripts/e2e_fixes.py
 
 Removing finished downloads with and without their files, downloads that share a name,
 cookies of a page with links to other sites, schedules across a restart, quitting with
-downloads waiting, and "when finished" while a retry is pending.
+downloads waiting, "when finished" while a retry is pending or a download is added, slow
+sites sent by the browser, page scanning, copied cURL commands, the log file and the
+window's content policy.
 
 It uses your real Nexdrop database, so the database is backed up first and restored
 afterwards. Downloads go to a temporary folder. Close Nexdrop first.
@@ -25,8 +27,13 @@ SEEN = []  # (host the request was for, path, Cookie header)
 check, results = q.check, q.results
 
 
+LOG = os.path.join(os.environ['LOCALAPPDATA'], 'Nexdrop', 'logs', 'nexdrop.log')
+
+
 class Handler(q.Handler):
     def _data(self):
+        if self.path.startswith('/slow_site'):
+            time.sleep(5)
         SEEN.append((self.headers.get('Host', '').split(':')[0], self.path.lstrip('/'), self.headers.get('Cookie')))
         return super()._data()
 
@@ -71,6 +78,9 @@ def main():
     FILES['night_bps150000.bin'] = blob(3 * MB, 9)
     FILES['good.bin'], FILES['flaky_late.bin'] = blob(200_000, 10), blob(200_000, 11)
     FILES['running_bps100000.bin'], FILES['waiting.bin'] = blob(6 * MB, 12), blob(200_000, 13)
+    FILES['slow_site.zip'], FILES['tick.bin'], FILES['late.bin'] = blob(200_000, 14), blob(1000, 15), blob(1000, 16)
+    FILES['scan.zip'] = blob(1000, 17)
+    FILES['page.html'] = b'<a href="scan.zip?id=1&amp;key=secret-token">file</a>'
     server = q.Server(('127.0.0.1', 0), Handler)
     server.handle_error = lambda *a: None  # connections the app closes on purpose
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -115,6 +125,33 @@ def main():
             if not r.get('ok'):
                 raise RuntimeError(f'could not save the queue: {r}')
             return r['ok']['id']
+
+        # ---- the window runs under its content policy without breaking it
+        ui.ws.call('Page.enable')
+        ui.ws.call('Page.addScriptToEvaluateOnNewDocument', {'source':
+            "window.__csp = []; document.addEventListener('securitypolicyviolation', e => window.__csp.push(e.violatedDirective + ' ' + e.blockedURI))"})
+        ui.ws.call('Page.reload')
+        time.sleep(3)
+
+        def js(expression):
+            return ui.ws.call('Runtime.evaluate', {'expression': expression, 'returnByValue': True})['result']['result'].get('value')
+
+        check('policy: the interface breaks no rule', js('JSON.stringify(window.__csp)') == '[]', js('JSON.stringify(window.__csp)'))
+        check('policy: the interface is there and styled', js("document.querySelectorAll('button').length > 5 && getComputedStyle(document.body).backgroundColor !== 'rgba(0, 0, 0, 0)'"))
+        js("(() => { const s = document.createElement('script'); s.textContent = 'window.__injected = 1'; document.body.append(s); })()")
+        check('policy: injected scripts do not run', js('typeof window.__injected') == 'undefined')
+
+        # ---- adding a download stops a pending "shut down" (a countdown inside the app: it ends with it)
+        off = save(name='Off', after_done='shutdown')
+        try:
+            ends(add('tick.bin', off), timeout=10)
+            time.sleep(1)
+            counting = 'Shutting down in' in (js('document.body.innerText') or '')
+            add('late.bin')
+        finally:
+            still = ui.invoke('cancel_completion_action_cmd')
+        check('shut down: the countdown was running', counting)
+        check('shut down: adding a download cancels it', still.get('ok') is not True, still)
 
         # A queue whose failed download retries after 8 s; the check on it comes last.
         late = save(name='Late', after_done='program', after_done_program=bat, retry_count=1, retry_delay_secs=8)
@@ -168,8 +205,32 @@ def main():
         check('page links: links on the same site get its cookies', bool(mine) and any(x == 'session=secret' for x in mine), mine)
         check('page links: links to another site never get them', bool(theirs) and not any(theirs), theirs)
 
+        # ---- a site that answers slowly, sent by the browser without asking first
+        if settings:
+            ui.invoke('update_settings_cmd', {'settings': {**settings, 'default_destination': dest, 'browser_prompt': False}})
+        t0 = time.time()
+        code, body = http('/download', {'url': f'{base}/slow_site.zip'})
+        took = time.time() - t0
+        check('browser: a slow site is answered before the extension gives up', code == 200 and body.get('success') is True and took < 5.5, (code, body, f'{took:.1f}s'))
+
+        def slow_ones():
+            return [t for t in ui.invoke('get_all_downloads_cmd').get('ok') or [] if t['url'].endswith('/slow_site.zip')]
+        check('browser: it is added once and finishes', bool(wait(lambda: [t['status'] for t in slow_ones()] == ['completed'], 50)), [t['status'] for t in slow_ones()])
+
+        # ---- scanning a page, copying a command
+        found = [l['url'] for l in ui.invoke('grab_page_links_cmd', {'url': f'{base}/page.html'}).get('ok') or []]
+        check('scan: links with & come out right', found == [f'{base}/scan.zip?id=1&key=secret-token'], found)
+        evil = add('scan.zip?q=$(calc)`id`')
+        cmd = ui.invoke('get_curl_command_cmd', {'id': evil}).get('ok') or ''
+        check('cURL: nothing in a link can run a command', cmd.startswith('curl ') and '$' not in cmd and '`' not in cmd, cmd)
+
         # ---- the pending retry from the start
         check('retry: the action runs once everything is really done', bool(wait(lambda: os.path.exists(marker), 25)) and task(flaky).get('status') == 'completed', task(flaky).get('status'))
+
+        # ---- the log file
+        log = open(LOG, encoding='utf-8').read() if os.path.exists(LOG) else ''
+        check('log: says what started, finished and failed', 'started on' in log and ' finished (' in log and ' failed: ' in log, log[-600:])
+        check('log: has no full links or file names', not any(x in log for x in ('.bin', '.zip', 'secret', base + '/')), log[-600:])
 
         # ---- a schedule that closes, then a restart
         now = time.localtime()

@@ -39,6 +39,7 @@ pub fn quit_app(app: &AppHandle) {
         if let Some(manager) = app.try_state::<Arc<DownloadManager>>() {
             manager.shutdown().await;
         }
+        log::info!("Nexdrop closed");
         app.exit(0);
     });
 }
@@ -59,6 +60,33 @@ fn tell_about_the_tray_once(app: &AppHandle) {
     );
 }
 
+/// A small log file for problem reports: what started, finished or failed, never full
+/// addresses. Two files of at most 1 MB. The app runs fine without it.
+fn start_log(app: &AppHandle) {
+    use tauri_plugin_log::{Builder, RotationStrategy, Target, TargetKind, TimezoneStrategy};
+    let mut targets = vec![Target::new(TargetKind::Folder { path: util::log_dir(), file_name: Some("nexdrop".into()) })];
+    if cfg!(debug_assertions) {
+        targets.push(Target::new(TargetKind::Stdout));
+    }
+    let plugin = Builder::new()
+        .targets(targets)
+        .level(log::LevelFilter::Off)
+        .level_for("nexdrop_lib", log::LevelFilter::Info)
+        .max_file_size(1_000_000)
+        .rotation_strategy(RotationStrategy::KeepSome(1))
+        .timezone_strategy(TimezoneStrategy::UseLocal)
+        .build();
+    if let Err(e) = app.plugin(plugin) {
+        eprintln!("No log file: {e}");
+    }
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("Internal error: {}", util::without_links(&info.to_string()));
+        default(info);
+    }));
+    log::info!("Nexdrop {} started on {}", app.package_info().version, std::env::consts::OS);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let result = tauri::Builder::default()
@@ -72,13 +100,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
-            if cfg!(debug_assertions) {
-                app.handle().plugin(
-                    tauri_plugin_log::Builder::default()
-                        .level(log::LevelFilter::Info)
-                        .build(),
-                )?;
-            }
+            start_log(app.handle());
 
             let app_data_dir = util::data_dir();
             let _ = std::fs::create_dir_all(&app_data_dir);
@@ -183,6 +205,7 @@ pub fn run() {
             get_extension_dir_cmd,
             open_extension_dir_cmd,
             get_app_info_cmd,
+            open_log_dir_cmd,
         ])
         .build(tauri::generate_context!());
 

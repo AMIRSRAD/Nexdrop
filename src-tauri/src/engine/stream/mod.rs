@@ -29,7 +29,7 @@ use crate::engine::auth::build_header_list;
 use crate::engine::downloader::{
     backoff_delay, check_disk_space, file_name_of, finish_task, part_path, paused, same_host, wait_paused, DownloadEngine,
 };
-use crate::engine::probe::{reserve_unique_path, sanitize_filename};
+use crate::engine::probe::sanitize_filename;
 use crate::engine::speed::RateLimiter;
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Nexdrop/1.0";
@@ -770,18 +770,18 @@ impl DownloadEngine {
         let _ = started;
 
         // ── put the pieces together
-        let final_path = reserve_unique_path(&dest_dir, &file_name_of(&dest_dir.join(&filename))).map_err(|e| format!("Cannot create the final file: {e}"))?;
+        let final_name = file_name_of(&dest_dir.join(&filename));
+        let final_path;
         if resolved.can_join() {
-            let (v, a, out) = (part_paths[0].clone(), part_paths[1].clone(), final_path.clone());
+            let (v, a, out) = (part_paths[0].clone(), part_paths[1].clone(), partial.clone());
             let joined = tokio::task::spawn_blocking(move || fmp4::mux(&v, &a, &out)).await.map_err(|e| format!("Internal error: {e}"))?;
             if let Err(e) = joined {
-                let _ = tokio::fs::remove_file(&final_path).await;
+                let _ = tokio::fs::remove_file(&partial).await;
                 return Err(format!("Couldn't join the video and audio: {e}"));
             }
+            final_path = self.place_finished(&partial, &dest_dir, &final_name).await?;
         } else {
-            tokio::fs::rename(&part_paths[0], &final_path).await.map_err(|e| {
-                format!("Failed to move the finished video into place: {e}")
-            })?;
+            final_path = self.place_finished(&part_paths[0], &dest_dir, &final_name).await?;
             if let Some(audio_part) = part_paths.get(1) {
                 // Audio that can't be joined stays next to the video as its own file.
                 let ext = match resolved.tracks[1].container {
@@ -790,9 +790,7 @@ impl DownloadEngine {
                     _ => "m4a",
                 };
                 let stem = final_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                if let Ok(audio_final) = reserve_unique_path(&dest_dir, &format!("{stem}.audio.{ext}")) {
-                    let _ = tokio::fs::rename(audio_part, audio_final).await;
-                }
+                self.place_finished(audio_part, &dest_dir, &format!("{stem}.audio.{ext}")).await?;
             }
         }
         remove_partials(&partial);

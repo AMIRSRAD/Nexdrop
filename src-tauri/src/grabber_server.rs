@@ -84,16 +84,22 @@ pub struct GrabberServer;
 impl GrabberServer {
     pub fn start(app_handle: AppHandle, manager: Arc<DownloadManager>) {
         tauri::async_runtime::spawn(async move {
-            let listener = match TcpListener::bind(BRIDGE_ADDR).await {
-                Ok(l) => {
-                    log::info!("Browser bridge listening on http://{BRIDGE_ADDR}");
-                    l
-                }
-                Err(e) => {
-                    log::warn!("Failed to bind browser bridge on {BRIDGE_ADDR}: {e}");
-                    return;
+            // Another program (or a Nexdrop that is still closing) may hold the port: keep trying,
+            // or the browser extension would stay disconnected until the next start.
+            let mut told = false;
+            let listener = loop {
+                match TcpListener::bind(BRIDGE_ADDR).await {
+                    Ok(l) => break l,
+                    Err(e) => {
+                        if !told {
+                            log::warn!("Browser bridge: {BRIDGE_ADDR} is not free ({e}); trying again every 10 seconds");
+                            told = true;
+                        }
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
                 }
             };
+            log::info!("Browser bridge listening on {BRIDGE_ADDR}");
 
             loop {
                 let Ok((socket, _)) = listener.accept().await else { continue };
@@ -207,7 +213,7 @@ async fn route(req: &Request, from_extension: bool, app: &AppHandle, mgr: &Arc<D
             if req.path == "/download" {
                 handle_download(&body, app, mgr).await
             } else {
-                handle_parse_page(&body).await
+                handle_parse_page(&body, mgr).await
             }
         }
 
@@ -265,24 +271,16 @@ async fn handle_download(body: &str, app: &AppHandle, mgr: &Arc<DownloadManager>
         .map(|c| HashMap::from([("Cookie".to_string(), c.to_string())]));
 
     // Like IDM: show the download window so the folder, name and queue can be chosen.
-    if mgr.get_settings().browser_prompt {
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.show();
-            let _ = window.unminimize();
-            let _ = window.set_focus();
-            let _ = window.emit(
-                "download-requested",
-                serde_json::json!({
-                    "url": grab.url.trim(),
-                    "filename": grab.filename,
-                    "referer": grab.referer,
-                    "user_agent": grab.user_agent,
-                    "headers": custom_headers,
-                    "expected_checksum": grab.expected_checksum,
-                }),
-            );
-            return Reply::json("200 OK", serde_json::json!({ "success": true, "prompt": true }));
-        }
+    let prompt = serde_json::json!({
+        "url": grab.url.trim(),
+        "filename": grab.filename,
+        "referer": grab.referer,
+        "user_agent": grab.user_agent,
+        "headers": custom_headers,
+        "expected_checksum": grab.expected_checksum,
+    });
+    if mgr.get_settings().browser_prompt && show_prompt(app, &prompt) {
+        return Reply::json("200 OK", serde_json::json!({ "success": true, "prompt": true }));
     }
 
     let req = AddDownloadRequest {
@@ -308,20 +306,57 @@ async fn handle_download(body: &str, app: &AppHandle, mgr: &Arc<DownloadManager>
         stream_variant: None,
     };
 
-    match mgr.add_download(req).await {
-        Ok(task) => {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-                let _ = window.emit("download-intercepted", &task);
-            }
+    // The extension waits 6 seconds, then lets the browser download the file itself. A slow
+    // site must not end in both downloading it: answer in time and finish adding afterwards.
+    let manager = Arc::clone(mgr);
+    let mut adding = tauri::async_runtime::spawn(async move { manager.add_download(req).await });
+    match tokio::time::timeout(ANSWER_WITHIN, &mut adding).await {
+        Ok(Ok(Ok(task))) => {
+            show_added(app, &task);
             Reply::json(
                 "200 OK",
                 serde_json::json!({ "success": true, "task_id": task.id, "filename": task.filename }),
             )
         }
-        Err(e) => Reply::error("400 Bad Request", &e),
+        Ok(Ok(Err(e))) => Reply::error("400 Bad Request", &e),
+        Ok(Err(e)) => Reply::error("500 Internal Server Error", &e.to_string()),
+        Err(_) => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                match adding.await {
+                    Ok(Ok(task)) => show_added(&app, &task),
+                    // The browser has let go of it: show the window, which says what is wrong.
+                    _ => {
+                        show_prompt(&app, &prompt);
+                    }
+                }
+            });
+            Reply::json("200 OK", serde_json::json!({ "success": true, "pending": true }))
+        }
+    }
+}
+
+/// How long the browser extension may wait for an answer (it gives up after 6 seconds).
+const ANSWER_WITHIN: Duration = Duration::from_secs(4);
+
+fn bring_forward(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    let window = app.get_webview_window("main")?;
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    Some(window)
+}
+
+fn show_added(app: &AppHandle, task: &crate::db::models::DownloadTask) {
+    if let Some(window) = bring_forward(app) {
+        let _ = window.emit("download-intercepted", task);
+    }
+}
+
+fn show_prompt(app: &AppHandle, prompt: &serde_json::Value) -> bool {
+    match bring_forward(app) {
+        Some(window) => window.emit("download-requested", prompt).is_ok(),
+        None => false,
     }
 }
 
@@ -439,7 +474,7 @@ fn handle_download_many(body: &[u8], app: &AppHandle) -> Reply {
     Reply::json("200 OK", serde_json::json!({ "success": true, "count": count }))
 }
 
-async fn handle_parse_page(body: &str) -> Reply {
+async fn handle_parse_page(body: &str, mgr: &Arc<DownloadManager>) -> Reply {
     let req = match serde_json::from_str::<PageParseRequest>(body) {
         Ok(r) => r,
         Err(e) => return Reply::error("400 Bad Request", &format!("Invalid JSON: {e}")),
@@ -447,7 +482,7 @@ async fn handle_parse_page(body: &str) -> Reply {
     if !is_http_url(&req.url) {
         return Reply::error("400 Bad Request", "Only http and https pages can be scanned");
     }
-    match extract_links_from_page(&req.url).await {
+    match extract_links_from_page(&mgr.page_client(), &req.url).await {
         Ok(links) => Reply::json("200 OK", serde_json::json!({ "success": true, "links": links })),
         Err(e) => Reply::error("500 Internal Server Error", &e),
     }
@@ -532,15 +567,49 @@ async fn write_reply(socket: &mut TcpStream, reply: Reply, allow_origin: Option<
 
 // ─────────────────────────── page link extraction ───────────────────────────
 
-pub async fn extract_links_from_page(target_url: &str) -> Result<Vec<GrabbedLink>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
+/// `text` from a page's source as the browser reads it (`a?x=1&amp;y=2` is `a?x=1&y=2`).
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let entity = rest.char_indices().take(10).find(|(_, c)| *c == ';').map(|(end, _)| &rest[1..end]);
+        let decoded = entity.and_then(|e| match e {
+            "amp" => Some('&'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            _ => {
+                let number = e.strip_prefix('#')?;
+                let code = match number.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                    None => number.parse().ok()?,
+                };
+                char::from_u32(code)
+            }
+        });
+        match (decoded, entity) {
+            (Some(c), Some(e)) => {
+                out.push(c);
+                rest = &rest[e.len() + 2..];
+            }
+            _ => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
 
+pub async fn extract_links_from_page(client: &reqwest::Client, target_url: &str) -> Result<Vec<GrabbedLink>, String> {
     let mut res = client
         .get(target_url)
+        .header(reqwest::header::USER_AGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
+        .timeout(Duration::from_secs(20))
         .send()
         .await
         .map_err(|e| format!("Failed to fetch web page: {e}"))?;
@@ -556,6 +625,8 @@ pub async fn extract_links_from_page(target_url: &str) -> Result<Vec<GrabbedLink
         }
     }
 
+    // Relative links belong to where the page really is, after any redirect.
+    let base_url = res.url().clone();
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = res.chunk().await.map_err(|e| format!("Failed to read page: {e}"))? {
         bytes.extend_from_slice(&chunk);
@@ -563,15 +634,17 @@ pub async fn extract_links_from_page(target_url: &str) -> Result<Vec<GrabbedLink
             return Err("The page is too large to scan".to_string());
         }
     }
-    let html = String::from_utf8_lossy(&bytes);
+    Ok(links_in_html(&base_url, &String::from_utf8_lossy(&bytes)))
+}
 
-    let base_url = url::Url::parse(target_url).map_err(|e| e.to_string())?;
+fn links_in_html(base_url: &url::Url, html: &str) -> Vec<GrabbedLink> {
     let mut links = Vec::new();
     let mut seen_urls = std::collections::HashSet::new();
 
     // Scan for href="..." and src="..."
     for token in html.split(&['"', '\''][..]) {
-        let trimmed = token.trim();
+        let decoded = decode_entities(token.trim());
+        let trimmed = decoded.trim();
         if trimmed.starts_with("http://")
             || trimmed.starts_with("https://")
             || (trimmed.starts_with('/') && trimmed.len() > 1 && !trimmed.starts_with("//"))
@@ -608,7 +681,7 @@ pub async fn extract_links_from_page(target_url: &str) -> Result<Vec<GrabbedLink
         }
     }
 
-    Ok(links)
+    links
 }
 
 fn is_downloadable_extension(ext: &str) -> bool {
@@ -637,6 +710,15 @@ fn categorize_extension(ext: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_links_are_read_the_way_a_browser_reads_them() {
+        let base = url::Url::parse("https://files.example.com/list/").unwrap();
+        let html = r#"<a href="get.zip?id=1&amp;key=a&#38;x=2">x</a> <a href='/b.pdf?a=1&b=2'>y</a> <a href="https://o.test/c.mp4?t=&#x26;">z</a>"#;
+        let urls: Vec<String> = links_in_html(&base, html).into_iter().map(|l| l.url).collect();
+        assert_eq!(urls, ["https://files.example.com/list/get.zip?id=1&key=a&x=2", "https://files.example.com/b.pdf?a=1&b=2", "https://o.test/c.mp4?t=&"]);
+        assert_eq!(decode_entities("a & b &unknown; &amp;lt; é&"), "a & b &unknown; &lt; é&");
+    }
 
     #[test]
     fn link_text_names_a_file_only_when_it_looks_like_one() {

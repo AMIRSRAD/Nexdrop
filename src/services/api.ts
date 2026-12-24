@@ -625,7 +625,7 @@ export const api = {
     }
     return {
       browsers: [
-        { id: 'edge', name: 'Microsoft Edge', family: 'chromium', installed: true, connected: true, ever_connected: true, last_seen_secs_ago: 40, version: '1.8.1' },
+        { id: 'edge', name: 'Microsoft Edge', family: 'chromium', installed: true, connected: true, ever_connected: true, last_seen_secs_ago: 40, version: '1.8.2' },
         { id: 'firefox', name: 'Mozilla Firefox', family: 'firefox', installed: true, connected: false, ever_connected: false },
       ],
       signed_firefox: false,
@@ -762,11 +762,17 @@ export const api = {
     }
   },
 
+  async openLogDir(): Promise<void> {
+    if (isTauri()) {
+      await invoke('open_log_dir_cmd');
+    }
+  },
+
   async getAppInfo(): Promise<{ name: string; version: string }> {
     if (isTauri()) {
       return await invoke<{ name: string; version: string }>('get_app_info_cmd');
     }
-    return { name: 'Nexdrop', version: '1.8.1' };
+    return { name: 'Nexdrop', version: '1.8.2' };
   },
 
   /** Cancels a pending "sleep / shut down when finished" countdown. */

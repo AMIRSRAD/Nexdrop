@@ -101,7 +101,7 @@ Paste a `.m3u8` or `.mpd` video link and pick a quality. Nexdrop downloads the p
 
 ### Looks inside a download
 
-Double-click a running download to see its connections, its checksum, and an **Activity** log of what happened to it (started, retried, verified). If something ever goes wrong, **Copy diagnostics** gives you text to paste into a bug report.
+Double-click a running download to see its connections, its checksum, and an **Activity** log of what happened to it (started, retried, verified). If something ever goes wrong, **Copy diagnostics** gives you text to paste into a bug report. For anything else, **Settings > About > Log file** opens a small log of what the app did; it contains no full links or file names.
 
 ![A download's activity log](docs/screenshots/details-activity.png)
 
@@ -256,7 +256,7 @@ The end-to-end scripts (Python 3, `pip install selenium` for the browser ones) n
 python scripts/e2e_queues.py          # queues and schedules
 python scripts/e2e_queue_order.py     # ordering, Download now
 python scripts/e2e_features.py        # refresh link, replace, proxy test, removal
-python scripts/e2e_fixes.py           # removing files, same names, cookies, restart, quitting
+python scripts/e2e_fixes.py           # removing files, same names, cookies, restart, quitting, log file
 python scripts/e2e_bulk.py            # Add multiple
 python scripts/e2e_resolver.py        # Find the download
 python scripts/e2e_extension.py       # real Edge and Firefox with the extension

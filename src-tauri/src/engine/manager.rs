@@ -76,6 +76,11 @@ pub struct DownloadManager {
     app_handle: AppHandle,
 }
 
+/// How the log file names a download: enough to tell them apart, without its name or address.
+fn short_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
 impl DownloadManager {
     pub fn new(app_handle: AppHandle, db_path: PathBuf) -> Self {
         Self {
@@ -281,6 +286,12 @@ impl DownloadManager {
         self.probe(url, Some(&settings.proxy_mode), settings.custom_proxy_url.as_deref(), &opts).await
     }
 
+    /// Client for reading a web page, with the proxy from settings.
+    pub fn page_client(&self) -> reqwest::Client {
+        let settings = self.get_settings();
+        self.engine.clients().probe(Some(&settings.proxy_mode), settings.custom_proxy_url.as_deref())
+    }
+
     pub async fn add_download(self: &Arc<Self>, req: AddDownloadRequest) -> Result<DownloadTask, String> {
         self.add_download_at(req, None).await
     }
@@ -320,6 +331,8 @@ impl DownloadManager {
     }
 
     async fn add_download_at(self: &Arc<Self>, req: AddDownloadRequest, created_at: Option<i64>) -> Result<DownloadTask, String> {
+        // Someone is using the computer: it must not turn off under a new download.
+        self.cancel_pending_power_action();
         // HLS / DASH links are downloaded segment by segment, not as one file.
         if req.stream_variant.is_some() || stream::is_stream_url(&req.url) {
             return self.add_stream(req, created_at).await;
@@ -890,7 +903,7 @@ impl DownloadManager {
         for task in tasks.into_iter().filter(|t| t.kind == "torrent" && t.status == DownloadStatus::Completed && t.seeding) {
             let bytes = self.get_db_conn().ok().and_then(|c| Repository::get_torrent_bytes(&c, &task.id).ok().flatten());
             if let Err(e) = self.torrents.start_seeding(&task, bytes, &self.torrent_settings()).await {
-                log::warn!("Could not resume sharing {}: {e}", task.filename);
+                log::warn!("Could not resume sharing {}: {}", short_id(&task.id), crate::util::without_links(&e.to_string()));
                 if let Ok(conn) = self.get_db_conn() {
                     let _ = Repository::update_torrent_state(&conn, &task.id, task.uploaded_bytes, false);
                 }
@@ -1047,6 +1060,7 @@ impl DownloadManager {
         if self.queue_by_id(id).is_none() {
             return Err("Queue not found".to_string());
         }
+        self.cancel_pending_power_action();
         self.queue_runtime.lock().entry(id.to_string()).or_default().forced_open = true;
         if let Ok(conn) = self.get_db_conn() {
             let now = chrono::Utc::now().timestamp();
@@ -1206,7 +1220,7 @@ impl DownloadManager {
             let failed = manager.get_download(&id).ok().flatten().filter(|t| t.status == DownloadStatus::Failed);
             if let (Some(task), Ok(conn)) = (failed, manager.get_db_conn()) {
                 let _ = Repository::update_status(&conn, &id, DownloadStatus::Queued, None, None, chrono::Utc::now().timestamp());
-                log::info!("Retrying {} automatically (attempt {used})", task.filename);
+                log::info!("Download {} is retried automatically (attempt {used})", short_id(&task.id));
                 let _ = manager.app_handle.emit("download-status-changed", serde_json::json!({ "id": id }));
             }
             // Only now, when it is back in line (or gone), does it stop counting as unfinished.
@@ -1339,6 +1353,7 @@ impl DownloadManager {
                 return;
             }
             manager.pending_power.lock().take();
+            log::info!("Downloads are done: {action}");
             match action.as_str() {
                 "sleep" => crate::power::sleep_computer(),
                 "hibernate" => crate::power::hibernate_computer(),
@@ -1605,6 +1620,7 @@ impl DownloadManager {
                         if let Ok(conn) = Repository::open_or_create(&db_path) {
                             let _ = Repository::save_download(&conn, &final_task);
                         }
+                        log::info!("Download {} finished ({} bytes)", short_id(&task_id), final_task.total_bytes);
                         let _ = app_handle.emit("download-completed", &final_task);
                         manager.completed_in_batch.fetch_add(1, Ordering::SeqCst);
                         *manager.queue_batches.lock().entry(queue_id.clone()).or_insert(0) += 1;
@@ -1619,6 +1635,7 @@ impl DownloadManager {
                     }
                 }
                 Err(err) => {
+                    log::warn!("Download {} failed: {}", short_id(&task_id), crate::util::without_links(&err));
                     if let Ok(conn) = Repository::open_or_create(&db_path) {
                         let now = chrono::Utc::now().timestamp();
                         let _ = Repository::update_status(&conn, &task_id, DownloadStatus::Failed, Some(&err), None, now);
@@ -1698,7 +1715,11 @@ impl DownloadManager {
         let conn = self.get_db_conn().map_err(|e| e.to_string())?;
         let task_opt = Repository::get_download(&conn, id).map_err(|e| e.to_string())?;
 
-        if let Some(_task) = task_opt {
+        if let Some(task) = task_opt {
+            if matches!(task.status, DownloadStatus::Completed | DownloadStatus::Downloading) {
+                return Ok(()); // finished or running already
+            }
+            self.cancel_pending_power_action();
             let now = chrono::Utc::now().timestamp();
             Repository::update_status(&conn, id, DownloadStatus::Queued, None, None, now).map_err(|e| e.to_string())?;
             self.process_queue().await;
@@ -1802,6 +1823,7 @@ impl DownloadManager {
         if matches!(task.status, DownloadStatus::Completed | DownloadStatus::Downloading) {
             return Ok(());
         }
+        self.cancel_pending_power_action();
         self.retries_used.lock().remove(id);
         let now = chrono::Utc::now().timestamp();
         Repository::update_status(&conn, id, DownloadStatus::Queued, None, None, now).map_err(|e| e.to_string())?;
@@ -1821,6 +1843,7 @@ impl DownloadManager {
         let task_opt = Repository::get_download(&conn, id).map_err(|e| e.to_string())?;
 
         if let Some(mut task) = task_opt {
+            self.cancel_pending_power_action();
             self.retries_used.lock().remove(id);
             task.status = DownloadStatus::Queued;
             task.error_message = None;

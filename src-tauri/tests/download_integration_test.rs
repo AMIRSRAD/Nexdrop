@@ -281,6 +281,36 @@ async fn single_connection_ranged_download_works() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// "Replace it": the finished file takes the old one's place, and only once it is complete.
+#[tokio::test]
+async fn replacing_keeps_the_old_file_until_the_new_one_is_ready() {
+    let payload = patterned(600_000);
+    let dir = temp_dir("replace");
+    std::fs::write(dir.join("r.bin"), b"old").unwrap();
+    let engine = fast_engine().with_overwrite(true);
+
+    let good = start_server(payload.clone(), Mode::Normal).await;
+    let missing = start_server(payload.clone(), Mode::NotFound).await;
+    assert!(run(&engine, make_task(&missing.url("x"), &dir, payload.len(), "r.bin", 2)).await.is_err());
+    assert_eq!(std::fs::read(dir.join("r.bin")).unwrap(), b"old", "a failed download leaves the old file");
+
+    #[cfg(windows)]
+    {
+        // Open in another program that doesn't share it: refused, and nothing is lost.
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("r.bin")).unwrap();
+        let err = run(&engine, make_task(&good.url("x"), &dir, payload.len(), "r.bin", 2)).await.unwrap_err();
+        assert!(err.contains("replace"), "{err}");
+        drop(held);
+        assert_eq!(std::fs::read(dir.join("r.bin")).unwrap(), b"old");
+    }
+
+    let done = run(&engine, make_task(&good.url("x"), &dir, payload.len(), "r.bin", 2)).await.unwrap();
+    assert_eq!(done.filename, "r.bin");
+    assert_file_equals(&dir, &done, &payload);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Two different files with the same name, in the same folder, at the same time.
 #[tokio::test]
 async fn downloads_with_the_same_name_never_mix() {

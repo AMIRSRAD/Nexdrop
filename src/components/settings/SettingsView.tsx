@@ -993,6 +993,14 @@ const About: React.FC<SectionProps> = ({ s, set }) => {
         </SettingRow>
       </Group>
 
+      <Group title="Problems">
+        <SettingRow title="Log file" description="What started, finished or failed. Handy when reporting a problem; it contains no full links or file names.">
+          <Button size="sm" variant="secondary" onClick={() => api.openLogDir().catch(() => {})}>
+            Show
+          </Button>
+        </SettingRow>
+      </Group>
+
       <Group title="Made by">
         <SettingRow title="Website" description="amirsrad.ir">
           <Button size="sm" variant="secondary" icon={Globe} onClick={() => api.openAuthorLink(AUTHOR_SITE)}>

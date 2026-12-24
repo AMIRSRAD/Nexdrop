@@ -330,8 +330,9 @@ export default function App() {
         let cmd: string;
         try {
           cmd = await api.getCurlCommand(task.id);
-        } catch {
-          cmd = `curl -L -C - -o "${task.filename}" "${task.url}"`;
+        } catch (err) {
+          toast.show({ tone: 'error', title: "Couldn't copy the cURL command", description: errText(err) });
+          return;
         }
         await navigator.clipboard.writeText(cmd);
         toast.show({ id: 'copied', tone: 'success', title: 'cURL command copied', duration: 1800 });

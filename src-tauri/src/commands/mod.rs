@@ -172,15 +172,49 @@ pub async fn get_curl_command_cmd(
         .get_download(&id)?
         .ok_or_else(|| "Download not found".to_string())?;
 
-    let mut curl = format!("curl -C - -L -o \"{}\"", task.filename);
-    if let Some(ref ua) = task.user_agent {
-        curl.push_str(&format!(" -A \"{}\"", ua));
+    curl_command(&task.filename, task.user_agent.as_deref(), task.referer.as_deref(), &task.url)
+}
+
+/// The command to paste in a terminal. Names and addresses come from websites, so nothing in
+/// them may mean something to PowerShell, cmd or bash inside double quotes.
+fn curl_command(filename: &str, user_agent: Option<&str>, referer: Option<&str>, url: &str) -> Result<String, String> {
+    let mut curl = format!("curl -C - -L -o \"{}\"", shell_text(filename));
+    if let Some(ua) = user_agent {
+        curl.push_str(&format!(" -A \"{}\"", shell_text(ua)));
     }
-    if let Some(ref ref_url) = task.referer {
-        curl.push_str(&format!(" -e \"{}\"", ref_url));
+    if let Some(referer) = referer.and_then(shell_url) {
+        curl.push_str(&format!(" -e \"{referer}\""));
     }
-    curl.push_str(&format!(" \"{}\"", task.url));
+    let url = shell_url(url).ok_or("This link can't be written as a cURL command")?;
+    curl.push_str(&format!(" \"{url}\""));
     Ok(curl)
+}
+
+/// Plain text for between double quotes; characters a shell would act on become `_`.
+fn shell_text(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '"' | '`' | '$' | '%' | '\\' | '\u{201c}' | '\u{201d}' | '\u{201e}' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect()
+}
+
+/// The same address with such characters percent-encoded, which means the same to the server.
+fn shell_url(url: &str) -> Option<String> {
+    let url = url::Url::parse(url.trim()).ok()?.to_string();
+    let mut out = String::with_capacity(url.len());
+    for (i, c) in url.char_indices() {
+        let encoded_already = c == '%' && url.as_bytes().get(i + 1..i + 3).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit));
+        match c {
+            '"' | '`' | '$' | '\\' | '!' => out.push_str(&format!("%{:02X}", c as u32)),
+            '%' if !encoded_already => out.push_str("%25"),
+            c if c.is_ascii() && !c.is_control() && c != ' ' => out.push(c),
+            c => out.extend(url::form_urlencoded::byte_serialize(c.to_string().as_bytes())),
+        }
+    }
+    Some(out)
 }
 
 #[tauri::command]
@@ -386,8 +420,8 @@ fn tokenize_command(cmd: &str) -> Vec<String> {
 }
 
 #[tauri::command]
-pub async fn grab_page_links_cmd(url: String) -> Result<Vec<crate::grabber_server::GrabbedLink>, String> {
-    crate::grabber_server::extract_links_from_page(&url).await
+pub async fn grab_page_links_cmd(state: State<'_, AppState>, url: String) -> Result<Vec<crate::grabber_server::GrabbedLink>, String> {
+    crate::grabber_server::extract_links_from_page(&state.page_client(), &url).await
 }
 
 /// Looks inside a torrent (magnet link, link to a `.torrent`, or the file's bytes) without downloading it.
@@ -508,6 +542,13 @@ pub async fn get_extension_dir_cmd(app: tauri::AppHandle) -> Result<String, Stri
 #[tauri::command]
 pub async fn open_extension_dir_cmd(app: tauri::AppHandle) -> Result<(), String> {
     let dir = extension_dir(&app).ok_or_else(|| "The browser extension folder was not found".to_string())?;
+    open::that(dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn open_log_dir_cmd() -> Result<(), String> {
+    let dir = crate::util::log_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     open::that(dir).map_err(|e| e.to_string())
 }
 
@@ -707,6 +748,27 @@ pub async fn open_author_link_cmd(url: String) -> Result<(), String> {
 #[cfg(test)]
 mod about_tests {
     use super::is_author_link;
+
+    #[test]
+    fn a_copied_curl_command_cannot_run_anything_else() {
+        let cmd = super::curl_command(
+            "a$(calc)`b`\u{201d};x%PATH%.zip",
+            Some("UA \"; calc; \""),
+            Some("https://r.test/$(calc)"),
+            "https://e.test/f/$(calc)`id`!x%20y?q=%PATH%&b=\"c\"#\u{201d}",
+        )
+        .unwrap();
+        let inside: String = cmd.split('"').skip(1).step_by(2).collect();
+        assert!(!inside.contains(['$', '`', '\\', '\u{201d}', '!']), "{cmd}");
+        assert!(!cmd.contains("%PATH%"), "{cmd}");
+        assert_eq!(cmd.matches('"').count(), 8, "{cmd}");
+        assert!(cmd.contains("x%20y"), "what was encoded stays as it is: {cmd}");
+        // Ordinary links are untouched.
+        assert_eq!(
+            super::curl_command("My file (1).zip", None, None, "https://e.test/a%20b.zip?x=1&y=2").unwrap(),
+            "curl -C - -L -o \"My file (1).zip\" \"https://e.test/a%20b.zip?x=1&y=2\""
+        );
+    }
 
     #[test]
     fn only_the_authors_pages_open() {

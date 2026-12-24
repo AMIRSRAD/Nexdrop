@@ -463,6 +463,15 @@ async fn hls_fmp4_with_separate_audio_becomes_one_mp4() {
     let payloads: Vec<String> = boxes.iter().filter(|(k, _)| k == "mdat").map(|(_, p)| String::from_utf8_lossy(p).to_string()).collect();
     assert_eq!(payloads, ["VIDEO0", "AUDIO0", "VIDEO1", "AUDIO1", "VIDEO2", "AUDIO2", "VIDEO3", "AUDIO3"], "interleaved by time");
     no_leftovers(&dir);
+
+    // "Replace it" puts the joined file where the old one was; otherwise both are kept.
+    std::fs::write(dir.join("f.mp4"), b"old").unwrap();
+    let (_tx, rx) = watch::channel(false);
+    let replaced = engine().with_overwrite(true).run_stream(task(&s.url("/f/master.m3u8"), &dir, "f.mp4", None), rx, Vec::new(), |_| {}).await.unwrap();
+    assert_eq!((replaced.filename.as_str(), read_final(&dir, &replaced) == out), ("f.mp4", true));
+    let kept = run(task(&s.url("/f/master.m3u8"), &dir, "f.mp4", None)).await.unwrap();
+    assert_eq!((kept.filename.as_str(), read_final(&dir, &kept) == out), ("f (1).mp4", true));
+    no_leftovers(&dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

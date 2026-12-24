@@ -785,7 +785,7 @@ let status_str: String = row.get(8)?;
 
     pub fn get_site_credential_for_domain(conn: &Connection, domain: &str) -> Result<Option<SiteCredential>> {
         let clean_domain = domain.to_lowercase().trim().to_string();
-        let mut stmt = conn.prepare("SELECT id, domain, username, password, token, notes FROM site_credentials WHERE domain = ?1 OR ?1 LIKE '%.' || domain LIMIT 1")?;
+        let mut stmt = conn.prepare("SELECT id, domain, username, password, token, notes FROM site_credentials WHERE domain = ?1 OR ?1 LIKE '%.' || domain ORDER BY length(domain) DESC LIMIT 1")?;
         let mut rows = stmt.query_map(params![clean_domain], |row| {
             Ok(SiteCredential {
                 id: row.get(0)?,
@@ -911,17 +911,38 @@ let status_str: String = row.get(8)?;
         rows.collect()
     }
 
+    /// Saved settings. One value that can't be read (written by another version, or damaged)
+    /// falls back to its default without taking the others with it.
+    fn read_settings(json: &str) -> Option<AppSettings> {
+        if let Ok(settings) = serde_json::from_str(json) {
+            return Some(settings);
+        }
+        let stored: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).ok()?;
+        let mut good = serde_json::Map::new();
+        for (key, value) in stored {
+            good.insert(key.clone(), value);
+            if serde_json::from_value::<AppSettings>(serde_json::Value::Object(good.clone())).is_err() {
+                log::warn!("The setting \"{key}\" could not be read; using its default");
+                good.remove(&key);
+            }
+        }
+        serde_json::from_value(serde_json::Value::Object(good)).ok()
+    }
+
     pub fn load_settings(conn: &Connection) -> Result<AppSettings> {
         let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = 'app_settings'")?;
         let mut rows = stmt.query([])?;
         if let Some(row) = rows.next()? {
             let json_str: String = row.get(0)?;
-            if let Ok(mut settings) = serde_json::from_str::<AppSettings>(&json_str) {
+            if let Some(mut settings) = Self::read_settings(&json_str) {
                 if crate::secrets::is_protected(&settings.proxy_password) {
                     settings.proxy_password = crate::secrets::unprotect(&settings.proxy_password).unwrap_or_default();
                 }
                 return Ok(settings);
             }
+            // Unreadable: keep a copy before the defaults take its place.
+            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('app_settings_unreadable', ?1)", params![json_str])?;
+            log::warn!("The saved settings could not be read; using the defaults");
         }
         let default_settings = AppSettings::default();
         let _ = Self::save_settings(conn, &default_settings);
@@ -1240,8 +1261,37 @@ mod tests {
         let settings = AppSettings { proxy_username: "me".into(), proxy_password: "s3cret-pass".into(), ..Default::default() };
         Repository::save_settings(&conn, &settings).unwrap();
         let raw: String = conn.query_row("SELECT value FROM settings WHERE key = 'app_settings'", [], |r| r.get(0)).unwrap();
-        assert!(!raw.contains("s3cret-pass"));
+        // Windows encrypts secrets for the user; elsewhere they are stored as they are (see secrets.rs).
+        assert_eq!(raw.contains("s3cret-pass"), !cfg!(windows));
         assert_eq!(Repository::load_settings(&conn).unwrap().proxy_password, "s3cret-pass");
+    }
+
+    #[test]
+    fn one_unreadable_setting_does_not_reset_the_others() {
+        let conn = Connection::open_in_memory().unwrap();
+        Repository::create_tables(&conn).unwrap();
+        let store = |v: &str| conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('app_settings', ?1)", params![v]).unwrap();
+        store(r#"{"default_destination":"D:/Mine","max_active_downloads":"many","sound_enabled":false,"settings_version":3}"#);
+        let s = Repository::load_settings(&conn).unwrap();
+        assert_eq!(s.default_destination, "D:/Mine");
+        assert!(!s.sound_enabled);
+        assert_eq!(s.max_active_downloads, AppSettings::default().max_active_downloads);
+        // Not readable at all: defaults, and the old text is kept.
+        store("{broken");
+        Repository::load_settings(&conn).unwrap();
+        let kept: String = conn.query_row("SELECT value FROM settings WHERE key = 'app_settings_unreadable'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, "{broken");
+    }
+
+    #[test]
+    fn the_login_of_the_closest_site_is_used() {
+        let conn = setup_test_db();
+        for (id, domain) in [("a", "example.com"), ("b", "files.example.com")] {
+            let cred: SiteCredential = serde_json::from_value(serde_json::json!({ "id": id, "domain": domain, "username": id })).unwrap();
+            Repository::save_site_credential(&conn, &cred).unwrap();
+        }
+        let id = |host: &str| Repository::get_site_credential_for_domain(&conn, host).unwrap().unwrap().id;
+        assert_eq!((id("files.example.com").as_str(), id("eu.files.example.com").as_str(), id("www.example.com").as_str()), ("b", "b", "a"));
     }
 
     #[test]
